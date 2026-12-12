@@ -23,6 +23,7 @@ from megatron.core.ops.attention.tree_cp.backends import (
     BlockAttentionForward,
 )
 from megatron.core.ops.attention.tree_cp.communication import (
+    PendingExchange,
     PointToPoint,
     pack_tensors,
     packed_size,
@@ -231,8 +232,9 @@ class MoveKVRing:
         self.next_rank = lane[(position + 1) % len(lane)]
         self.previous_rank = lane[(position - 1) % len(lane)]
         self.tokens = layout.token_count(rank)
-        origins = [lane[(position - step) % len(lane)] for step in range(len(lane))]
-        self.bundle_rows = [layout.bundle_count(origin) for origin in origins]
+        # The bundle this rank holds at each step: its own, then those of the ranks before it.
+        self.origins = [lane[(position - step) % len(lane)] for step in range(len(lane))]
+        self.bundle_rows = [layout.bundle_count(origin) for origin in self.origins]
         self.calls = [
             plan_kernel_calls(
                 layout.tokens[rank],
@@ -242,8 +244,29 @@ class MoveKVRing:
                 same_lane=True,
                 device=device,
             )
-            for origin in origins
+            for origin in self.origins
         ]
+        # Ranks whose queries read this rank's bundle and so return a gradient for it.
+        self.readers = [
+            peer
+            for peer in lane
+            if peer != rank
+            and plan_kernel_calls(
+                layout.tokens[peer],
+                layout.tokens[rank],
+                layout.prompt_count(rank),
+                same_rank=False,
+                same_lane=True,
+            )
+        ]
+
+    def _rotate(self, bundle: Tensor, step: int) -> tuple[PendingExchange | None, Tensor | None]:
+        """Start passing the bundle on and receiving the one of the next step, if any."""
+        if step + 1 == len(self.calls):
+            return None, None
+        incoming = bundle.new_empty((2, self.bundle_rows[step + 1], *bundle.shape[2:]))
+        pending = self.link.begin([(self.next_rank, bundle)], [(self.previous_rank, incoming)])
+        return pending, incoming
 
     def forward(self, query, key, value, prompt_key, prompt_value):
         """See :class:`TreeAttentionOperation`."""
@@ -251,12 +274,13 @@ class MoveKVRing:
         output, log_sum_exp = _empty_state(query)
         bundle = _bundle(key, value, prompt_key, prompt_value)
         for step, calls in enumerate(self.calls):
+            # The bundle travels on while this rank attends to it.
+            pending, incoming = self._rotate(bundle, step)
             self.kernels.accumulate(
                 calls, query, bundle[0], bundle[1], output, log_sum_exp, fresh=step == 0
             )
-            if step + 1 < len(self.calls):
-                incoming = bundle.new_empty((2, self.bundle_rows[step + 1], *bundle.shape[2:]))
-                self.link.exchange([(self.next_rank, bundle)], [(self.previous_rank, incoming)])
+            self.link.end(pending)
+            if incoming is not None:
                 bundle = incoming
         output = output.to(query.dtype)
         self.kernels.timers.forward_seconds += self.kernels.now() - start
@@ -270,36 +294,35 @@ class MoveKVRing:
         grad_query = torch.zeros_like(query)
         bundle = _bundle(key, value, prompt_key, prompt_value)
         grad_bundle = torch.zeros_like(bundle)
-        steps = len(self.calls)
+        # The bundles rotate as in the forward pass. The gradient of each visiting bundle
+        # stays here until the ring is done and then returns straight to the bundle's owner.
+        returned = []
+        grad_visiting = grad_bundle
         for step, calls in enumerate(self.calls):
-            self.kernels.backpropagate(
-                calls,
-                grad_output,
-                query,
-                bundle[0],
-                bundle[1],
-                output,
-                log_sum_exp,
-                grad_query,
-                grad_bundle[0],
-                grad_bundle[1],
-            )
-            if steps == 1:
-                break
-            # The bundle travels with its gradient. After the last step only the gradient is
-            # still needed: it returns to the rank that owns the bundle.
-            rows = self.bundle_rows[(step + 1) % steps]
-            if step + 1 < steps:
-                outgoing = torch.cat([bundle, grad_bundle])
-                incoming = bundle.new_empty((4, rows, *bundle.shape[2:]))
-                self.link.exchange([(self.next_rank, outgoing)], [(self.previous_rank, incoming)])
-                bundle, grad_bundle = incoming[:2], incoming[2:]
-            else:
-                incoming = bundle.new_empty((2, rows, *bundle.shape[2:]))
-                self.link.exchange(
-                    [(self.next_rank, grad_bundle)], [(self.previous_rank, incoming)]
+            pending, incoming = self._rotate(bundle, step)
+            if calls:
+                self.kernels.backpropagate(
+                    calls,
+                    grad_output,
+                    query,
+                    bundle[0],
+                    bundle[1],
+                    output,
+                    log_sum_exp,
+                    grad_query,
+                    grad_visiting[0],
+                    grad_visiting[1],
                 )
-                grad_bundle = incoming
+                if step > 0:
+                    returned.append((self.origins[step], grad_visiting))
+            self.link.end(pending)
+            if incoming is not None:
+                bundle = incoming
+                grad_visiting = torch.zeros_like(incoming) if self.calls[step + 1] else None
+        buffers = [(reader, torch.empty_like(grad_bundle)) for reader in self.readers]
+        self.link.exchange(returned, buffers)
+        for _, buffer in buffers:
+            grad_bundle += buffer
         grads = _split_bundle_grad(grad_bundle, self.tokens, prompt_key is not None)
         self.kernels.timers.backward_seconds += self.kernels.now() - start
         return (grad_query, *grads)
@@ -373,26 +396,50 @@ class MoveQ:
             )
         ]
 
+    def _rotate(
+        self, visiting: Tensor, step: int, row_shape: tuple[int, ...], dtype: torch.dtype
+    ) -> tuple[PendingExchange | None, Tensor | None]:
+        """Start passing a visiting message on and receiving the next one, if any.
+
+        Args:
+            visiting: Message this rank holds at ``step``; step zero is its own.
+            step: Number of rotations done so far.
+            row_shape: Shape of one token's part of a message.
+            dtype: Element type of a message.
+
+        Returns:
+            The pending exchange and the buffer of the next message, ``[tokens, *row_shape]``.
+        """
+        if step == len(self.visitors):
+            return None, None
+        incoming = torch.empty(
+            (self.visitor_tokens[step], *row_shape), dtype=dtype, device=visiting.device
+        )
+        pending = self.link.begin([(self.next_rank, visiting)], [(self.previous_rank, incoming)])
+        return pending, incoming
+
     def forward(self, query, key, value, prompt_key, prompt_value):
         """See :class:`TreeAttentionOperation`."""
         start = self.kernels.now()
         output, log_sum_exp = _empty_state(query)
         bundle = _bundle(key, value, prompt_key, prompt_value)
+        # Queries travel on while the rank that holds them attends for them.
+        pending, incoming = self._rotate(query, 0, query.shape[1:], query.dtype)
         self.kernels.accumulate(
             self.home_calls, query, bundle[0], bundle[1], output, log_sum_exp, fresh=True
         )
-        visiting = query
         partial_states = []
-        for owner, tokens, calls in zip(self.visitors, self.visitor_tokens, self.visitor_calls):
-            incoming = query.new_empty((tokens, *query.shape[1:]))
-            self.link.exchange([(self.next_rank, visiting)], [(self.previous_rank, incoming)])
+        for step, (owner, calls) in enumerate(zip(self.visitors, self.visitor_calls), start=1):
+            self.link.end(pending)
             visiting = incoming
+            pending, incoming = self._rotate(visiting, step, query.shape[1:], query.dtype)
             if calls:
                 partial, partial_lse = _empty_state(visiting)
                 self.kernels.accumulate(
                     calls, visiting, bundle[0], bundle[1], partial, partial_lse, fresh=True
                 )
                 partial_states.append((owner, pack_tensors([partial_lse, partial.to(query.dtype)])))
+        self.link.end(pending)
         specs = [(tuple(log_sum_exp.shape), log_sum_exp.dtype), (tuple(query.shape), query.dtype)]
         buffers = [
             (host, torch.empty(packed_size(specs), dtype=torch.uint8, device=query.device))
@@ -414,6 +461,13 @@ class MoveQ:
         grad_query = torch.zeros_like(query)
         bundle = _bundle(key, value, prompt_key, prompt_value)
         grad_bundle = torch.zeros_like(bundle)
+        # A visiting message holds the log-sum-exp, queries, outputs and output gradients of
+        # one rank; ``width`` is its number of bytes per token.
+        head = (query.shape[1],)
+        token_specs = [(head, log_sum_exp.dtype)] + [(tuple(query.shape[1:]), query.dtype)] * 3
+        width = (packed_size(token_specs),)
+        visiting = pack_tensors([log_sum_exp, query, output, grad_output]).view(-1, *width)
+        pending, incoming = self._rotate(visiting, 0, width, torch.uint8)
         self.kernels.backpropagate(
             self.home_calls,
             grad_output,
@@ -426,16 +480,19 @@ class MoveQ:
             grad_bundle[0],
             grad_bundle[1],
         )
-        visiting = pack_tensors([log_sum_exp, query, output, grad_output])
         returned = []
-        for owner, tokens, calls in zip(self.visitors, self.visitor_tokens, self.visitor_calls):
+        for step, (owner, tokens, calls) in enumerate(
+            zip(self.visitors, self.visitor_tokens, self.visitor_calls), start=1
+        ):
+            self.link.end(pending)
+            visiting = incoming
+            pending, incoming = self._rotate(visiting, step, width, torch.uint8)
             rows = (tokens, *query.shape[1:])
             specs = [((tokens, query.shape[1]), log_sum_exp.dtype)] + [(rows, query.dtype)] * 3
-            incoming = torch.empty(packed_size(specs), dtype=torch.uint8, device=query.device)
-            self.link.exchange([(self.next_rank, visiting)], [(self.previous_rank, incoming)])
-            visiting = incoming
             if calls:
-                owner_lse, owner_query, owner_output, owner_grad = unpack_tensors(visiting, specs)
+                owner_lse, owner_query, owner_output, owner_grad = unpack_tensors(
+                    visiting.reshape(-1), specs
+                )
                 owner_grad_query = torch.zeros_like(owner_query)
                 self.kernels.backpropagate(
                     calls,
@@ -450,6 +507,7 @@ class MoveQ:
                     grad_bundle[1],
                 )
                 returned.append((owner, owner_grad_query))
+        self.link.end(pending)
         buffers = [(host, torch.empty_like(query)) for host in self.hosts]
         self.link.exchange(returned, buffers, reduction=True)
         for _, buffer in buffers:
@@ -510,21 +568,23 @@ class ExchangeKV:
                 rows = sum(own[index].length for index in read)
                 self.readers.append((peer, segment_rows(own, read, device), rows))
 
-    def _exchange(self, bundle: Tensor) -> list[Tensor]:
-        """Send the rows other ranks read and receive the rows this rank reads."""
+    def _exchange(self, bundle: Tensor) -> tuple[PendingExchange | None, list[Tensor]]:
+        """Start sending the rows other ranks read and receiving the rows this rank reads."""
         sends = [(peer, bundle[:, rows].contiguous()) for peer, rows, _ in self.readers]
         received = [bundle.new_empty((2, rows, *bundle.shape[2:])) for _, rows, _ in self.sources]
-        self.link.exchange(
+        pending = self.link.begin(
             sends, [(peer, buffer) for (peer, _, _), buffer in zip(self.sources, received)]
         )
-        return received
+        return pending, received
 
     def forward(self, query, key, value, prompt_key, prompt_value):
         """See :class:`TreeAttentionOperation`."""
         start = self.kernels.now()
         output, log_sum_exp = _empty_state(query)
-        received = self._exchange(torch.stack([key, value]))
+        # The rows travel while this rank attends to its own.
+        pending, received = self._exchange(torch.stack([key, value]))
         self.kernels.accumulate(self.home_calls, query, key, value, output, log_sum_exp, fresh=True)
+        self.link.end(pending)
         for (_, _, calls), remote in zip(self.sources, received):
             self.kernels.accumulate(calls, query, remote[0], remote[1], output, log_sum_exp)
         output = output.to(query.dtype)
@@ -537,7 +597,7 @@ class ExchangeKV:
         """See :class:`TreeAttentionOperation`."""
         start = self.kernels.now()
         bundle = torch.stack([key, value])
-        received = self._exchange(bundle)
+        pending, received = self._exchange(bundle)
         grad_query = torch.zeros_like(query)
         grad_bundle = torch.zeros_like(bundle)
         self.kernels.backpropagate(
@@ -552,6 +612,7 @@ class ExchangeKV:
             grad_bundle[0],
             grad_bundle[1],
         )
+        self.link.end(pending)
         returned = []
         for (peer, _, calls), remote in zip(self.sources, received):
             grad_remote = torch.zeros_like(remote)

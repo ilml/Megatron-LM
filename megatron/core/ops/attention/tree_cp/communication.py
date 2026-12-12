@@ -36,6 +36,14 @@ class CommunicationStats:
         self.reduction_seconds = 0.0
 
 
+@dataclass
+class PendingExchange:
+    """An exchange in flight. Holds its tensors so that they outlive the transfer."""
+
+    requests: list
+    tensors: list[Tensor]
+
+
 def pack_tensors(tensors: Sequence[Tensor]) -> Tensor:
     """Concatenate tensors of any dtypes into one byte buffer for a single message."""
     return torch.cat([tensor.contiguous().view(torch.uint8).reshape(-1) for tensor in tensors])
@@ -90,21 +98,28 @@ class PointToPoint:
         self.stats = stats if stats is not None else CommunicationStats()
         self.timed = timed
 
-    def exchange(
+    def begin(
         self,
         sends: Sequence[tuple[int, Tensor]],
         receives: Sequence[tuple[int, Tensor]],
         reduction: bool = False,
-    ) -> None:
-        """Send each tensor to its peer and fill each buffer from its peer, then wait.
+    ) -> PendingExchange | None:
+        """Start sending each tensor to its peer and filling each buffer from its peer.
 
         Every rank of the exchange must call this with matching operations. At most one
-        message may travel between an ordered pair of ranks per call.
+        message may travel between an ordered pair of ranks per call. The tensors and the
+        buffers must stay alive and unchanged until :meth:`end` returns; work that only reads
+        the sent tensors may run in between and overlaps with the transfer.
+
+        With timing on, the exchange completes here, so its time excludes overlapped work.
 
         Args:
             sends: ``(peer, tensor)`` pairs; ``peer`` is a rank of the group.
             receives: ``(peer, buffer)`` pairs; the buffer has the sender's shape and dtype.
             reduction: Whether to account the traffic as partial-state reduction.
+
+        Returns:
+            The exchange to pass to :meth:`end`, or ``None`` when nothing is left to wait for.
         """
         peers = self.global_ranks
         operations = [
@@ -115,20 +130,39 @@ class PointToPoint:
             for peer, buffer in receives
         ]
         if not operations:
-            return
-        start = self._now() if self.timed else 0.0
-        for request in torch.distributed.batch_isend_irecv(operations):
-            request.wait()
+            return None
         sent = sum(tensor.numel() * tensor.element_size() for _, tensor in sends)
         if reduction:
             self.stats.reduction_bytes_sent += sent
         else:
             self.stats.bytes_sent += sent
-        if self.timed:
-            elapsed = self._now() - start
-            self.stats.seconds += elapsed
-            if reduction:
-                self.stats.reduction_seconds += elapsed
+        if not self.timed:
+            tensors = [tensor for _, tensor in (*sends, *receives)]
+            return PendingExchange(torch.distributed.batch_isend_irecv(operations), tensors)
+        start = self._now()
+        for request in torch.distributed.batch_isend_irecv(operations):
+            request.wait()
+        elapsed = self._now() - start
+        self.stats.seconds += elapsed
+        if reduction:
+            self.stats.reduction_seconds += elapsed
+        return None
+
+    @staticmethod
+    def end(pending: PendingExchange | None) -> None:
+        """Wait for the exchange started by :meth:`begin`."""
+        if pending is not None:
+            for request in pending.requests:
+                request.wait()
+
+    def exchange(
+        self,
+        sends: Sequence[tuple[int, Tensor]],
+        receives: Sequence[tuple[int, Tensor]],
+        reduction: bool = False,
+    ) -> None:
+        """Run one exchange to completion; see :meth:`begin`."""
+        self.end(self.begin(sends, receives, reduction))
 
     @staticmethod
     def _now() -> float:

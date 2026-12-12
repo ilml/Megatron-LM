@@ -15,7 +15,7 @@ Strategies:
   mega_r         prompt prefilled once, all responses on one ring
   dcp            prompt held once, block-level placement, direct key-value exchange
   tree_cp        planner-selected plan
-  tree_cp_n      TreeMoveKV with one rank per lane
+  tree_cp_n      TreeMoveKV with as many lanes as there are branches, one per rank at most
   tree_cp_ring   TreeMoveKV with one lane
   tree_cp_moveq  MoveQ
 
@@ -417,12 +417,17 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
             pair_work=profile.pair_seconds,
         )
     else:
+        # As many lanes as the branches allow: every rank its own lane when there are enough.
+        branches = max(sum(length > 0 for length in replay), 1)
+        most_lanes = max(
+            lanes for lanes in range(1, ranks + 1) if ranks % lanes == 0 and lanes <= branches
+        )
         options = {
             "tree_cp": {},
             "tree_cp_n": {
                 "degrees": (ranks,),
                 "primitives": (ReplayPrimitive.TREE_MOVE_KV,),
-                "lanes": (ranks,),
+                "lanes": (most_lanes,),
             },
             "tree_cp_ring": {
                 "degrees": (ranks,),

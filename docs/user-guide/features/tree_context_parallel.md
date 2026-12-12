@@ -127,7 +127,7 @@ prompt-response corpora:
 | `mega_r` | Prefill once, then one zigzag ring over all ranks for the responses |
 | `dcp` | Block-level placement, key-values fetched from the ranks that own them, one pass |
 | `tree_cp` | The planner's choice |
-| `tree_cp_n`, `tree_cp_ring`, `tree_cp_moveq` | The planner restricted to one lane per rank, to one ring, or to MoveQ |
+| `tree_cp_n`, `tree_cp_ring`, `tree_cp_moveq` | The planner at full degree restricted to as many lanes as there are branches (one per rank at most), to one ring, or to MoveQ |
 
 ## Limitations
 

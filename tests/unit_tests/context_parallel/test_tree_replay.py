@@ -271,6 +271,24 @@ def _plans(world, tree):
     }
 
 
+def _assert_engine_matches_flattened(group, tree, plan):
+    """Loss, target count and parameter gradients of a plan against flattened trajectories."""
+    model = _seed_parameters(_build_model())
+    parameters = list(model.parameters())
+    expected_loss = _flattened_loss(model, tree)
+    expected = torch.autograd.grad(expected_loss, parameters)
+
+    result = TreeReplayEngine(model, group).run(tree, plan)
+    loss = _summed(torch.tensor([result.loss], dtype=torch.float64, device="cuda"), group)
+    targets = _summed(torch.tensor([result.targets], device="cuda"), group)
+
+    assert int(targets) == tree.target_count
+    torch.testing.assert_close(loss[0], expected_loss.detach(), rtol=1e-10, atol=1e-10)
+    for parameter, expected_grad in zip(parameters, expected):
+        grad = torch.zeros_like(parameter) if parameter.grad is None else parameter.grad
+        torch.testing.assert_close(_summed(grad, group), expected_grad, rtol=1e-8, atol=1e-9)
+
+
 def _summed(values, group):
     values = values.clone()
     torch.distributed.all_reduce(values, group=group)
@@ -296,23 +314,32 @@ def test_engine_reproduces_flattened_training(name):
     try:
         world = torch.distributed.get_world_size()
         group = parallel_state.get_data_parallel_group()
-        model = _seed_parameters(_build_model())
         tree = _tree(world)
-        parameters = list(model.parameters())
+        _assert_engine_matches_flattened(group, tree, _plans(world, tree)[name])
+    finally:
+        Utils.destroy_model_parallel()
 
-        expected_loss = _flattened_loss(model, tree)
-        expected = torch.autograd.grad(expected_loss, parameters)
 
-        engine = TreeReplayEngine(model, group)
-        result = engine.run(tree, _plans(world, tree)[name])
-        loss = _summed(torch.tensor([result.loss], dtype=torch.float64, device="cuda"), group)
-        targets = _summed(torch.tensor([result.targets], device="cuda"), group)
-
-        assert int(targets) == tree.target_count
-        torch.testing.assert_close(loss[0], expected_loss.detach(), rtol=1e-10, atol=1e-10)
-        for parameter, expected_grad in zip(parameters, expected):
-            grad = torch.zeros_like(parameter) if parameter.grad is None else parameter.grad
-            torch.testing.assert_close(_summed(grad, group), expected_grad, rtol=1e-8, atol=1e-9)
+@pytest.mark.parametrize("primitive", [ReplayPrimitive.TREE_MOVE_KV, ReplayPrimitive.MOVE_Q])
+def test_engine_replays_a_prompt_shorter_than_the_group(primitive):
+    """The planner keeps every prefill lane within the prompt, and the plan trains exactly."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        world = torch.distributed.get_world_size()
+        generator = torch.Generator().manual_seed(3)
+        tree = ReplayTree(
+            prompt=torch.randint(VOCAB, (max(world - 1, 1),), generator=generator),
+            responses=tuple(
+                torch.randint(VOCAB, (6 + branch,), generator=generator)
+                for branch in range(2 * world)
+            ),
+            weights=tuple(0.5 + 0.25 * branch for branch in range(2 * world)),
+        )
+        shape = AttentionShape(layers=2, query_heads=4, kv_heads=2, head_dim=8, value_bytes=8)
+        planner = ReplayPlanner(shape, ClusterProfile(), world, primitives=(primitive,))
+        plan = planner.plan(tree.prompt_length, tree.response_lengths).plan
+        assert max(len(lane) for lane in plan.prefill_lanes) <= tree.prompt_length
+        _assert_engine_matches_flattened(parallel_state.get_data_parallel_group(), tree, plan)
     finally:
         Utils.destroy_model_parallel()
 

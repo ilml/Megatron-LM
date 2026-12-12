@@ -336,6 +336,11 @@ class ReplayPlanner:
                         for round_lanes in grids[key]
                     )
                 plan = ReplayPlan(degree, primitive, rounds, lanes, placement, self.zigzag)
+                # Every rank of a pass holds a token: a prefill lane cannot be longer than
+                # the prompt, nor a fused ring longer than the longest trajectory.
+                longest = prompt_length + max(replay_lengths) if rounds == 0 else prompt_length
+                if max(len(lane) for lane in plan.prefill_lanes) > longest:
+                    continue
                 estimate = self.estimate(plan, prompt_length, replay_lengths)
                 if estimate is None:
                     continue
@@ -343,7 +348,7 @@ class ReplayPlanner:
                 if best is None or estimate.seconds < best[1].seconds:
                     best = (plan, estimate)
         if best is None:
-            raise ValueError("No feasible plan: the tree does not fit in the memory limit.")
+            raise ValueError("No feasible plan: the tree fits no candidate in memory or in tokens.")
         return PlannedReplay(best[0], best[1], candidates)
 
     def _grids(self, degree: int, units: int) -> list[tuple[ReplayPrimitive, int, int]]:

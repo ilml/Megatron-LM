@@ -158,7 +158,10 @@ class Trainer:
                 previous=None if stage == 0 else stage - 1,
                 next=None if stage == stages - 1 else stage + 1,
             )
-        self.engine = TreeReplayEngine(model, self.group, neighbors)
+        self.overlap_passes = arguments.overlap_passes
+        self.engine = TreeReplayEngine(
+            model, self.group, neighbors, overlap_passes=self.overlap_passes
+        )
         self.world_ranks = torch.distributed.get_world_size()
 
     def _optimizer(self):
@@ -375,7 +378,12 @@ def calibrate_scales(trainer: Trainer, profile: ClusterProfile, samples: int) ->
         ratios = []
         for seed, (prompt_length, response_lengths) in enumerate(held_out):
             planner = ReplayPlanner(
-                trainer.shape, profile, ranks, degrees=(ranks,), primitives=(primitive,)
+                trainer.shape,
+                profile,
+                ranks,
+                degrees=(ranks,),
+                primitives=(primitive,),
+                overlap_passes=trainer.overlap_passes,
             )
             planned = planner.plan(prompt_length, response_lengths)
             tree = random_tree(prompt_length, response_lengths, trainer.vocabulary, seed)
@@ -423,9 +431,9 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
             },
             "tree_cp_moveq": {"degrees": (ranks,), "primitives": (ReplayPrimitive.MOVE_Q,)},
         }[strategy]
-        planned = ReplayPlanner(trainer.shape, profile, ranks, **options).plan(
-            tree.prompt_length, tree.response_lengths
-        )
+        planned = ReplayPlanner(
+            trainer.shape, profile, ranks, overlap_passes=trainer.overlap_passes, **options
+        ).plan(tree.prompt_length, tree.response_lengths)
         plan, estimate = planned.plan, planned.estimate.seconds
     return plan, time.perf_counter() - start, estimate
 
@@ -461,6 +469,11 @@ def main() -> None:
         "--restart-per-strategy",
         action="store_true",
         help="start every strategy from the same parameters, to compare loss trajectories",
+    )
+    parser.add_argument(
+        "--overlap-passes",
+        action="store_true",
+        help="run all forwards of a tree before its backwards, so that pipeline stages overlap",
     )
     parser.add_argument("--block-tokens", type=int, default=512)
     parser.add_argument("--lr", type=float, default=1e-6)
@@ -548,6 +561,7 @@ def main() -> None:
                     "group_size": arguments.group_size,
                     "ranks": trainer.world_ranks,
                     "pipeline_stages": arguments.pipeline_stages,
+                    "overlap_passes": arguments.overlap_passes,
                     "strategy": strategy,
                     "plans": sorted({step["plan"] for step in steps}),
                     "step_seconds": _mean(kept, "step_seconds"),

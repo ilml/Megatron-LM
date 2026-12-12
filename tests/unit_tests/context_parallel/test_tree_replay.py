@@ -107,6 +107,14 @@ def test_planner_adds_rounds_to_fit_memory():
         ReplayPlanner(
             QWEN_7B, ClusterProfile(token_bytes=1.0e6, memory_bytes=1.0e6), group_size=8
         ).plan(600, lengths)
+    # Rounds that overlap do not share memory, so more rounds cannot help.
+    overlapped = ReplayPlanner(QWEN_7B, profile, group_size=8, overlap_passes=True)
+    rounds = tight.plan
+    assert rounds.rounds > 1
+    assert (
+        overlapped.estimate(rounds, 600, [length - 1 for length in lengths]).peak_bytes
+        > tight.estimate.peak_bytes
+    )
 
 
 def test_place_blocks_covers_the_tree_with_balanced_ranks():
@@ -294,8 +302,11 @@ def test_engine_reproduces_flattened_training(name):
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("name", ["flattened_ring_micro_batches", "prompt_reuse_ring", "move_q"])
-def test_engine_reproduces_flattened_training_across_pipeline_stages(name):
+@pytest.mark.parametrize("overlap_passes", [False, True])
+@pytest.mark.parametrize(
+    "name", ["flattened_ring_micro_batches", "prompt_reuse_ring", "lane_rings", "move_q"]
+)
+def test_engine_reproduces_flattened_training_across_pipeline_stages(name, overlap_passes):
     """Two pipeline stages that exchange activations give the gradients of the whole model."""
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() % 2 != 0:
         pytest.skip("needs an even number of ranks")
@@ -326,7 +337,7 @@ def test_engine_reproduces_flattened_training_across_pipeline_stages(name):
             previous=None if stage == 0 else 0,
             next=None if stage == 1 else 1,
         )
-        engine = TreeReplayEngine(model, group, neighbors)
+        engine = TreeReplayEngine(model, group, neighbors, overlap_passes=overlap_passes)
         engine.run(tree, _plans(degree, tree)[name])
         for parameter_name, parameter in model.named_parameters():
             global_name = parameter_name.replace("layers.0.", f"layers.{stage}.")

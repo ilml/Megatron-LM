@@ -56,7 +56,12 @@ does, gives the gradient of the tree. Tensor parallelism is not supported yet.
 
 With pipeline parallelism every stage runs the same passes. A stage receives the activations
 of a pass from the previous stage, sends its output to the next one, and returns the input
-gradient during the backward of that pass.
+gradient during the backward of that pass. By default a pass goes forward and backward through
+all stages before the next pass starts, which frees its activations early but leaves the other
+stages idle. `TreeReplayEngine(..., overlap_passes=True)` runs the forwards of all passes of a
+tree first and the backwards in reverse order, so that consecutive stages work on consecutive
+passes at the same time; the activations of all passes are then alive together, and
+`ReplayPlanner(..., overlap_passes=True)` accounts for that memory.
 
 ## Usage
 

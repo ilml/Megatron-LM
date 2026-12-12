@@ -126,12 +126,19 @@ class TreeReplayEngine:
     gradients all rounds accumulated. Gradients land on the model parameters of every rank;
     summing them over the group gives the gradient of the tree's loss.
 
+    With ``overlap_passes`` the forward of every pass runs before any backward, and the
+    backwards run in reverse order. A pipeline stage then starts the next pass while the
+    following stage still works on the previous one, instead of idling until the previous
+    pass has gone forward and backward through every stage. The activations of all passes of
+    a tree are alive at the same time.
+
     Args:
         model: A ``GPTModel`` (or one pipeline stage of it) built with
             :class:`TreeContextParallelAttention` as core attention.
         group: Process group whose ranks execute trees together.
         pipeline: Neighbors across pipeline stages, or ``None`` without pipeline parallelism.
         timed: Whether to time attention and communication; adds device synchronization.
+        overlap_passes: Whether to run all forwards of a tree before its backwards.
     """
 
     def __init__(
@@ -140,6 +147,7 @@ class TreeReplayEngine:
         group: torch.distributed.ProcessGroup,
         pipeline: PipelineNeighbors | None = None,
         timed: bool = False,
+        overlap_passes: bool = False,
     ) -> None:
         self.model = model
         self.group = group
@@ -162,6 +170,7 @@ class TreeReplayEngine:
         self.first_stage = pipeline is None or pipeline.previous is None
         self.last_stage = pipeline is None or pipeline.next is None
         self.timed = timed
+        self.overlap_passes = overlap_passes
         self.phases = PhaseTimers()
         self._operations: dict[tuple[PassLayout, type], TreeAttentionOperation] = {}
 
@@ -186,7 +195,16 @@ class TreeReplayEngine:
         result = ReplayResult()
         if self.rank >= plan.degree:
             return result
-        first, *later = self._passes(tree, plan)
+        passes = self._passes(tree, plan)
+        if self.overlap_passes:
+            for step in passes:
+                self._timed(step, self._forward, step, tree, plan, loss_scale, result)
+            # In reverse, the replay passes leave their gradients on the prompt key-values
+            # before the prefill pass, which comes first, is backpropagated.
+            for step in reversed(passes):
+                self._timed(step, self._backward, step)
+            return result
+        first, *later = passes
         # A prefill pass stays open while the replay passes read its key-values and leave
         # gradients on them; its backward runs last. Any other pass is closed at once.
         prefill = first.record_cache is not None

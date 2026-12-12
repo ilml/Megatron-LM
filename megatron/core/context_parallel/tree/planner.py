@@ -274,6 +274,8 @@ class ReplayPlanner:
         max_rounds: Largest number of replay rounds.
         max_exact_units: Largest number of branches placed exactly.
         zigzag: Whether plans shard sequences over a lane in zigzag order.
+        overlap_passes: Whether the engine keeps all passes of a tree alive at once (see
+            :class:`TreeReplayEngine`): rounds then add up in memory instead of sharing it.
     """
 
     def __init__(
@@ -287,6 +289,7 @@ class ReplayPlanner:
         max_rounds: int = 4,
         max_exact_units: int = 10,
         zigzag: bool = True,
+        overlap_passes: bool = False,
     ) -> None:
         if degrees is None:
             degrees = sorted({2**power for power in range(group_size.bit_length())} | {group_size})
@@ -298,6 +301,7 @@ class ReplayPlanner:
         self.max_rounds = max_rounds
         self.max_exact_units = max_exact_units
         self.zigzag = zigzag
+        self.overlap_passes = overlap_passes
 
     def plan(self, prompt_length: int, response_lengths: Sequence[int]) -> PlannedReplay:
         """Return the fastest feasible plan of a tree.
@@ -475,17 +479,19 @@ class ReplayPlanner:
         ) + self._ring_seconds(prompt_length, prefill_ranks)
 
         replay = 0.0
-        round_tokens = 0.0
+        round_tokens = 0.0  # tokens of a rank in the largest round
+        alive_tokens = 0.0  # replay tokens whose activations a rank holds at once
         for round_lanes in plan.placement:
             total = sum(replay_lengths[branch] for lane in round_lanes for branch in lane)
             slowest = 0.0
+            held = 0.0
             for lane in round_lanes:
                 lengths = [replay_lengths[branch] for branch in lane]
                 if max(lengths) < lane_size:
                     return None
                 tokens = sum(lengths) / lane_size
                 pairs = sum(length * length for length in lengths) / 2 / lane_size
-                round_tokens = max(round_tokens, tokens)
+                held = max(held, tokens)
                 if plan.primitive is ReplayPrimitive.TREE_MOVE_KV:
                     pairs += sum(lengths) * prompt_length / lane_size
                     calls = lane_size + (lane_size + 1) * self._sequence_calls(lengths, lane_size)
@@ -500,13 +506,16 @@ class ReplayPlanner:
                     )
                 slowest = max(slowest, seconds)
             replay += slowest
+            round_tokens = max(round_tokens, held)
+            alive_tokens = alive_tokens + held if self.overlap_passes else round_tokens
 
-        # Activations of the prefill stay alive during replay; a round is freed when it ends.
+        # Activations of the prefill stay alive during replay. A round is freed when it ends,
+        # unless the passes overlap.
         cache = 2 * shape.layers * prompt_tokens * shape.kv_token_bytes
         buffers = 4 * (round_tokens + prompt_tokens) * shape.kv_token_bytes
         if plan.primitive is ReplayPrimitive.MOVE_Q:
             buffers = 8 * round_tokens * shape.query_token_bytes
-        peak = (prompt_tokens + round_tokens) * profile.token_bytes + cache + buffers
+        peak = (prompt_tokens + alive_tokens) * profile.token_bytes + cache + buffers
         if peak > profile.memory_bytes:
             return None
         scale = profile.scale(plan.primitive)

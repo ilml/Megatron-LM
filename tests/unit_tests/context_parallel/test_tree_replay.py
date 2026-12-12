@@ -22,12 +22,14 @@ from megatron.core.context_parallel.tree.planner import (
     grid_cost,
     prompt_reuse_ring_plan,
 )
+from megatron.core.context_parallel.tree.schedule import TreeReplayForwardStep
 from megatron.core.context_parallel.tree.specs import with_tree_attention
 from megatron.core.context_parallel.tree.tree import ReplayTree
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.ops.attention.tree_cp.layout import PROMPT_SEQUENCE
 from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
+from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.transformer_block import (
     TransformerBlockSubmodules,
@@ -173,6 +175,7 @@ def _build_model(layers=2):
         use_cpu_initialization=True,
         pipeline_model_parallel_size=parallel_state.get_pipeline_model_parallel_world_size(),
         pipeline_dtype=torch.float64,
+        variable_seq_lengths=True,
     )
     stage = parallel_state.get_pipeline_model_parallel_rank()
     # Torch norms and the eager kernels keep the whole model differentiable in float64.
@@ -192,12 +195,12 @@ def _build_model(layers=2):
     return model.cuda().double()
 
 
-def _tree(world):
+def _tree(world, variant=0):
     """A tree with ``2 * world`` replayed branches of different lengths and a one-token branch."""
-    generator = torch.Generator().manual_seed(5)
-    lengths = [1] + [5 + (3 * branch) % 7 for branch in range(2 * world)]
+    generator = torch.Generator().manual_seed(5 + variant)
+    lengths = [1] + [5 + (3 * branch + variant) % 7 for branch in range(2 * world)]
     return ReplayTree(
-        prompt=torch.randint(VOCAB, (23,), generator=generator),
+        prompt=torch.randint(VOCAB, (23 + 2 * variant,), generator=generator),
         responses=tuple(torch.randint(VOCAB, (length,), generator=generator) for length in lengths),
         weights=tuple(0.25 * (branch % 5) - 0.5 for branch in range(len(lengths))),
     )
@@ -358,5 +361,65 @@ def test_engine_reproduces_flattened_training_across_pipeline_stages(name, overl
             torch.testing.assert_close(
                 _summed(grad, group), expected[global_name], rtol=1e-8, atol=1e-9
             )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("stages", [1, 2])
+def test_megatron_schedules_replay_trees_as_micro_batches(stages):
+    """A tree per micro-batch under Megatron's forward-backward functions, without pipelining
+    and in the 1F1B order, gives the mean over the trees of the per-token loss gradients."""
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() % stages != 0:
+        pytest.skip("the ranks do not divide into the stages")
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        world = torch.distributed.get_world_size()
+        if world % stages != 0:
+            pytest.skip("the ranks do not divide into the stages")
+        degree = world // stages
+        trees = [_tree(degree, variant) for variant in range(3)]
+        whole = _seed_parameters(_build_model())
+        losses = [_flattened_loss(whole, tree) for tree in trees]
+        mean_loss = sum(loss / tree.target_count for loss, tree in zip(losses, trees)) / len(trees)
+        expected = dict(
+            zip(
+                (name for name, _ in whole.named_parameters()),
+                torch.autograd.grad(mean_loss, list(whole.parameters())),
+            )
+        )
+        losses = [float(loss) for loss in losses]
+    finally:
+        Utils.destroy_model_parallel()
+
+    Utils.initialize_model_parallel(1, stages)
+    try:
+        group = parallel_state.get_data_parallel_group()
+        stage = parallel_state.get_pipeline_model_parallel_rank()
+        model = _seed_parameters(_build_model(), layer_offset=stage)
+        names = ["prompt_reuse_ring", "move_q", "split_blocks"]
+        batches = [(tree, _plans(degree, tree)[name]) for tree, name in zip(trees, names)]
+        reports = get_forward_backward_func()(
+            forward_step_func=TreeReplayForwardStep(group),
+            data_iterator=iter(batches),
+            model=[model],
+            num_microbatches=len(batches),
+            seq_length=1,
+            micro_batch_size=1,
+            forward_only=False,
+        )
+        for parameter_name, parameter in model.named_parameters():
+            global_name = parameter_name
+            if stages > 1:
+                global_name = parameter_name.replace("layers.0.", f"layers.{stage}.")
+            grad = torch.zeros_like(parameter) if parameter.grad is None else parameter.grad
+            torch.testing.assert_close(
+                _summed(grad, group) / degree, expected[global_name], rtol=1e-8, atol=1e-9
+            )
+        if stage == stages - 1:
+            assert len(reports) == len(trees)
+            for report, loss, tree in zip(reports, losses, trees):
+                total = _summed(report["lm loss"], group)
+                torch.testing.assert_close(float(total[0]), loss, rtol=1e-10, atol=1e-10)
+                assert int(total[1]) == tree.target_count
     finally:
         Utils.destroy_model_parallel()

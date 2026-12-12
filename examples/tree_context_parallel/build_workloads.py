@@ -13,6 +13,7 @@ Corpus files (download them first):
                 prompt, the answer the response.
   longalign     long.jsonl of LongAlign-10k: user message and assistant message.
   lmsys         parquet files of LMSYS-Chat-1M: every user-assistant turn is one pair.
+  wildchat      parquet files of WildChat-1M, by the same rule as lmsys.
   openthoughts  parquet files of OpenThoughts-114k: the problem and the reasoning trace.
 """
 
@@ -55,7 +56,7 @@ def corpus_pairs(dataset: str, files: list[Path]) -> Iterator[tuple[str, str]]:
     for path in sorted(files):
         if dataset in ("longreward", "longalign"):
             yield from _jsonl_pairs(path)
-        elif dataset == "lmsys":
+        elif dataset in ("lmsys", "wildchat"):
             yield from _parquet_pairs(path, "conversation", "role", "content")
         elif dataset == "openthoughts":
             yield from _parquet_pairs(path, "conversations", "from", "value")

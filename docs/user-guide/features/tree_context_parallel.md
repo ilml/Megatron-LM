@@ -43,6 +43,7 @@ Tree context parallelism executes the tree as a tree. It follows
 | `ReplayPlanner`, `assign_grid`, baseline plans | `megatron/core/context_parallel/tree/planner.py` |
 | Block-level placement in the style of dynamic context parallelism | `megatron/core/context_parallel/tree/block_placement.py` |
 | `TreeReplayEngine` | `megatron/core/context_parallel/tree/engine.py` |
+| `TreeReplayForwardStep`, the forward step for Megatron's forward-backward functions | `megatron/core/context_parallel/tree/schedule.py` |
 | Benchmark and workload builder | `examples/tree_context_parallel` |
 
 ## How ranks are used
@@ -102,6 +103,41 @@ Every rank of the group must pass the same tree and the same plan. The loss of a
 weighted negative log-likelihood of its response tokens; the weight of a branch is, for
 example, its advantage.
 
+### Under Megatron's forward-backward functions
+
+`TreeReplayForwardStep` is a `forward_step_func` for the functions `get_forward_backward_func`
+returns, so a training loop keeps its schedule, its gradient synchronization and its
+optimizer. A tree is one micro-batch: without pipeline parallelism it is forwarded and
+backpropagated at once, with pipeline parallelism the trees go through the stages in the 1F1B
+order and the stages exchange activations through Megatron's `P2PCommunicator`.
+
+```python
+from megatron.core.context_parallel.tree.schedule import TreeReplayForwardStep
+from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
+
+forward_step = TreeReplayForwardStep(parallel_state.get_data_parallel_group())
+batches = [(tree, planner.plan(tree.prompt_length, tree.response_lengths).plan) for tree in trees]
+losses = get_forward_backward_func()(
+    forward_step_func=forward_step,
+    data_iterator=iter(batches),
+    model=[model],  # GPTModel, or DistributedDataParallel around it
+    num_microbatches=len(batches),
+    seq_length=1,  # unused: the config sets variable_seq_lengths=True
+    micro_batch_size=1,
+    forward_only=False,
+)
+```
+
+The forward step builds all passes of a tree into one graph (`TreeReplayEngine.forward`): the
+replay passes read the prefill key-values directly, and the single backward of the schedule
+runs the replay passes before the prefill pass in the same order on every rank. A stage sends
+the rows of all passes in one tensor, so the model config needs `variable_seq_lengths=True`
+under pipeline parallelism. The activations of all passes of a tree are alive until its
+backward; plan with `ReplayPlanner(..., overlap_passes=True)`. The loss of a micro-batch is
+the mean token loss of its tree (or `loss_scale` times its sum, with `(tree, plan, loss_scale)`
+items); a rank backpropagates its share times the group size, so that the mean over the group
+taken by `DistributedDataParallel` is the gradient of that loss.
+
 The default `ClusterProfile` holds placeholder costs. `examples/tree_context_parallel/replay_benchmark.py`
 measures a profile for a model and a layout (compute per token and per attention pair, kernel
 call and exchange overheads, bytes per second, memory per token) and stores it as JSON.
@@ -118,6 +154,9 @@ prompt-response corpora:
   and records the step time, the attention and communication time, the prefill and replay
   time, the bytes moved and the plans. `--restart-per-strategy` starts every strategy from
   the same parameters, which makes the loss trajectories comparable.
+  `--schedule megatron` runs the trees through Megatron's forward-backward function instead
+  of the engine's own pass loop; `mega_n` then is one micro-batch per trajectory in the 1F1B
+  order.
 - `planner_benchmark.py` times the planner and block-level placement against the tree size.
 
 | Strategy | Plan |

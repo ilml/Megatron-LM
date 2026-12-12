@@ -132,6 +132,11 @@ class TreeReplayEngine:
     pass has gone forward and backward through every stage. The activations of all passes of
     a tree are alive at the same time.
 
+    :meth:`forward` instead builds every pass of a tree into one differentiable graph and
+    leaves the backward, and the exchange between pipeline stages, to the caller. That is the
+    form Megatron's forward-backward schedules need: a tree is one micro-batch (see
+    ``megatron.core.context_parallel.tree.schedule``).
+
     Args:
         model: A ``GPTModel`` (or one pipeline stage of it) built with
             :class:`TreeContextParallelAttention` as core attention.
@@ -167,8 +172,13 @@ class TreeReplayEngine:
         self.link = PointToPoint(group, self.communication, timed=timed)
         self.pipeline = pipeline
         self.pipeline_link = PointToPoint(pipeline.group) if pipeline is not None else None
-        self.first_stage = pipeline is None or pipeline.previous is None
-        self.last_stage = pipeline is None or pipeline.next is None
+        self.first_stage = getattr(model, "pre_process", True)
+        self.last_stage = getattr(model, "post_process", True)
+        if pipeline is not None and (
+            self.first_stage != (pipeline.previous is None)
+            or self.last_stage != (pipeline.next is None)
+        ):
+            raise ValueError("The pipeline neighbors do not match the stage of the model.")
         self.timed = timed
         self.overlap_passes = overlap_passes
         self.phases = PhaseTimers()
@@ -193,6 +203,8 @@ class TreeReplayEngine:
             This rank's share of the unscaled loss and of the predicted tokens.
         """
         result = ReplayResult()
+        if self.pipeline is None and not (self.first_stage and self.last_stage):
+            raise ValueError("A pipeline stage needs its neighbors to run a tree by itself.")
         if self.rank >= plan.degree:
             return result
         passes = self._passes(tree, plan)
@@ -218,6 +230,63 @@ class TreeReplayEngine:
             self._timed(first, self._backward, first)
         return result
 
+    def forward(
+        self,
+        tree: ReplayTree,
+        plan: ReplayPlan | BlockPlan,
+        loss_scale: float = 1.0,
+        received: Tensor | None = None,
+    ) -> tuple[Tensor, ReplayResult]:
+        """Forward every pass of one tree as a single differentiable graph.
+
+        The replay passes read the prompt key-values of the prefill pass directly, so one
+        backward on the returned tensor runs the replay passes before the prefill pass, in
+        the same order on every rank. Nothing is exchanged with other pipeline stages: the
+        caller passes the activations of the previous stage and sends the output on.
+
+        Args:
+            tree: The replay tree. Every rank of the group passes the same tree.
+            plan: The plan. Every rank of the group passes the same plan.
+            loss_scale: Factor applied to the summed token losses.
+            received: On a later stage, the output of the previous stage for this rank.
+
+        Returns:
+            The output of the stage and this rank's share of the unscaled loss and of the
+            predicted tokens. The output is the scaled loss on the last stage and otherwise
+            the rows of all passes, ``[tokens, 1, hidden]``. A rank the plan leaves idle
+            passes one row along that carries no gradient.
+        """
+        result = ReplayResult()
+        if self.first_stage != (received is None):
+            raise ValueError("Exactly the later stages receive activations.")
+        if self.rank >= plan.degree:
+            if received is None:
+                parameter = next(self.model.parameters())
+                received = torch.zeros(
+                    (1, 1, self.model.config.hidden_size),
+                    dtype=parameter.dtype,
+                    device=parameter.device,
+                    requires_grad=True,
+                )
+            return (received.sum() * 0.0 if self.last_stage else received * 1.0), result
+        passes = self._passes(tree, plan, attached=True)
+        first_row = 0
+        for step in passes:
+            rows = None
+            if received is not None:
+                rows = received[first_row : first_row + step.layout.token_count(self.rank)]
+                first_row += rows.shape[0]
+            self._timed(step, self._forward, step, tree, plan, loss_scale, result, rows, False)
+        if received is not None and first_row != received.shape[0]:
+            raise ValueError("The previous stage sent a different number of rows.")
+        if self.last_stage:
+            output = passes[0].loss
+            for step in passes[1:]:
+                output = output + step.loss
+        else:
+            output = torch.cat([step.output for step in passes])
+        return output, result
+
     def _timed(self, step: _Pass, function, *arguments) -> None:
         start = self.kernels.now()
         function(*arguments)
@@ -231,12 +300,15 @@ class TreeReplayEngine:
             self._operations[key] = build(layout, self.rank, self.kernels, self.link, self.device)
         return self._operations[key]
 
-    def _passes(self, tree: ReplayTree, plan: ReplayPlan | BlockPlan) -> list[_Pass]:
+    def _passes(
+        self, tree: ReplayTree, plan: ReplayPlan | BlockPlan, attached: bool = False
+    ) -> list[_Pass]:
+        """The passes of a tree; ``attached`` makes replay differentiate into the prefill."""
         if isinstance(plan, BlockPlan):
             layouts = block_layouts(tree.prompt_length, plan, self.group_size)
             if not plan.split:
                 return [_Pass("fused", layouts[0], self._operation(layouts[0], ExchangeKV))]
-            cache = PromptKeyValueCache()
+            cache = PromptKeyValueCache(attached)
             prefill, replay = layouts
             return [
                 _Pass("prefill", prefill, self._operation(prefill, MoveKVRing), record_cache=cache),
@@ -249,7 +321,7 @@ class TreeReplayEngine:
                     tree.prompt_length, tree.replay_lengths, plan, self.group_size
                 )
             ]
-        cache = PromptKeyValueCache()
+        cache = PromptKeyValueCache(attached)
         layout = prefill_layout(tree.prompt_length, plan, self.group_size)
         passes = [_Pass("prefill", layout, self._operation(layout, MoveKVRing), record_cache=cache)]
         build = MoveQ if plan.primitive is ReplayPrimitive.MOVE_Q else MoveKVRing
@@ -318,7 +390,12 @@ class TreeReplayEngine:
         plan: ReplayPlan | BlockPlan,
         loss_scale: float,
         result: ReplayResult,
+        received: Tensor | None = None,
+        exchange: bool = True,
     ) -> None:
+        """Forward one pass. With ``exchange`` a later stage receives its input from the
+        previous stage and a stage that is not the last sends its output on; without, the
+        input is ``received`` and the output stays in ``step``."""
         ids, positions, targets = self._inputs(step, tree, plan)
         device = self.device
         last_position = int(positions.max())
@@ -328,14 +405,17 @@ class TreeReplayEngine:
                 input_ids=ids.to(device).unsqueeze(0), position_ids=positions.unsqueeze(0)
             )
         else:
-            hidden = torch.empty(
-                (ids.numel(), 1, self.model.config.hidden_size),
-                dtype=next(self.model.parameters()).dtype,
-                device=device,
-            )
-            self.pipeline_link.exchange([], [(self.pipeline.previous, hidden)])
-            hidden.requires_grad_(True)
-            step.received = hidden
+            if exchange:
+                hidden = torch.empty(
+                    (ids.numel(), 1, self.model.config.hidden_size),
+                    dtype=next(self.model.parameters()).dtype,
+                    device=device,
+                )
+                self.pipeline_link.exchange([], [(self.pipeline.previous, hidden)])
+                hidden.requires_grad_(True)
+                step.received = hidden
+            else:
+                hidden = received
             # A later stage reads its input from here rather than from the forward argument.
             self.model.set_input_tensor(hidden)
         rotary = getattr(self.model, "rotary_pos_emb", None)
@@ -353,7 +433,8 @@ class TreeReplayEngine:
                 self.model.set_input_tensor(None)
         step.output = hidden
         if not self.last_stage:
-            self.pipeline_link.exchange([(self.pipeline.next, hidden.detach())], [])
+            if exchange:
+                self.pipeline_link.exchange([(self.pipeline.next, hidden.detach())], [])
             return
         # Touch every row so the backward reaches the attention of ranks without targets.
         step.loss = hidden.sum() * 0.0

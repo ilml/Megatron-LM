@@ -24,8 +24,13 @@ class PromptKeyValueCache:
 
     The prefill pass records the key-values each layer computed. Replay reads detached leaves
     of them, so every replay backward accumulates its gradient on the leaves, and one final
-    backward through the recorded tensors carries the sum into the prefill graph.
+    backward through the recorded tensors carries the sum into the prefill graph. An attached
+    cache hands replay the recorded tensors themselves: prefill and replay then form one
+    graph, for a single backward over all passes of a tree.
     """
+
+    attached: bool = False
+    """Whether replay reads the recorded tensors instead of detached leaves."""
 
     keys: dict[int, Tensor] = field(default_factory=dict)
     values: dict[int, Tensor] = field(default_factory=dict)
@@ -36,6 +41,9 @@ class PromptKeyValueCache:
         """Keep the key-values of a layer and create the leaves replay will read."""
         self.keys[layer_number] = key
         self.values[layer_number] = value
+        if self.attached:
+            self.key_leaves[layer_number], self.value_leaves[layer_number] = key, value
+            return
         self.key_leaves[layer_number] = key.detach().requires_grad_(key.requires_grad)
         self.value_leaves[layer_number] = value.detach().requires_grad_(value.requires_grad)
 

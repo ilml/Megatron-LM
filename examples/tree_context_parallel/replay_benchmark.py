@@ -21,6 +21,11 @@ Strategies:
   tree_cp_ring   TreeMoveKV with one lane
   tree_cp_moveq  MoveQ
 
+``--schedule engine`` lets the replay engine run the passes of a tree one after the other
+and exchange activations between the pipeline stages itself. ``--schedule megatron`` hands
+the trees to Megatron's forward-backward function (``get_forward_backward_func``): a tree is
+one micro-batch, and ``mega_n`` becomes one micro-batch per trajectory in the 1F1B order.
+
 Launch with ``python -m torch.distributed.run``; the world size must be a multiple of
 ``--pipeline-stages``.
 """
@@ -47,6 +52,7 @@ from megatron.core.context_parallel.tree.planner import (
     prompt_reuse_ring_plan,
     with_scales,
 )
+from megatron.core.context_parallel.tree.schedule import TreeReplayForwardStep
 from megatron.core.context_parallel.tree.specs import with_tree_attention
 from megatron.core.context_parallel.tree.tree import ReplayTree
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
@@ -55,6 +61,7 @@ from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transfor
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.ops.attention.tree_cp.communication import PointToPoint
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -107,6 +114,8 @@ def build_model(name: str, max_length: int, rope_fusion: bool) -> tuple[GPTModel
         params_dtype=torch.bfloat16,
         pipeline_dtype=torch.bfloat16,
         pipeline_model_parallel_size=stages,
+        # A stage sends as many rows as the plan of a tree gives its rank.
+        variable_seq_lengths=True,
     )
     model = GPTModel(
         config=config,
@@ -154,17 +163,25 @@ class Trainer:
         )
         self.learning_rate = arguments.lr
         self.optimizer = self._optimizer()
-        neighbors = None
-        if stages > 1:
-            neighbors = PipelineNeighbors(
-                parallel_state.get_pipeline_model_parallel_group(),
-                previous=None if stage == 0 else stage - 1,
-                next=None if stage == stages - 1 else stage + 1,
+        self.forward_step = None
+        if arguments.schedule == "megatron":
+            # Every pass of a tree is alive until the tree is backpropagated.
+            self.overlap_passes = True
+            self.forward_step = TreeReplayForwardStep(self.group)
+            self.forward_backward = get_forward_backward_func()
+            self.engine = self.forward_step.engine(model)
+        else:
+            neighbors = None
+            if stages > 1:
+                neighbors = PipelineNeighbors(
+                    parallel_state.get_pipeline_model_parallel_group(),
+                    previous=None if stage == 0 else stage - 1,
+                    next=None if stage == stages - 1 else stage + 1,
+                )
+            self.overlap_passes = arguments.overlap_passes
+            self.engine = TreeReplayEngine(
+                model, self.group, neighbors, overlap_passes=self.overlap_passes
             )
-        self.overlap_passes = arguments.overlap_passes
-        self.engine = TreeReplayEngine(
-            model, self.group, neighbors, overlap_passes=self.overlap_passes
-        )
         self.world_ranks = torch.distributed.get_world_size()
 
     def _optimizer(self):
@@ -206,14 +223,44 @@ class Trainer:
         self.engine.communication.reset()
         self.engine.phases.reset()
 
+    def run(self, tree: ReplayTree, plan: ReplayPlan | BlockPlan) -> float:
+        """Forward and backward one tree under the schedule; returns this rank's loss sum."""
+        if self.forward_step is None:
+            return self.engine.run(tree, plan, loss_scale=self.group_size / tree.target_count).loss
+        batches = [(tree, plan, 1.0 / tree.target_count)]
+        if isinstance(plan, ReplayPlan) and plan.trajectories_per_pass:
+            # Flattened trajectories are micro-batches of their own, as Megatron trains them.
+            size = plan.trajectories_per_pass
+            whole = dataclasses.replace(plan, trajectories_per_pass=0)
+            parts = [
+                ReplayTree(
+                    tree.prompt,
+                    tree.responses[first : first + size],
+                    tree.weights[first : first + size],
+                )
+                for first in range(0, len(tree.responses), size)
+            ]
+            # The schedule averages over the micro-batches.
+            batches = [(part, whole, len(parts) / tree.target_count) for part in parts]
+        reports = self.forward_backward(
+            forward_step_func=self.forward_step,
+            data_iterator=iter(batches),
+            model=[self.model],
+            num_microbatches=len(batches),
+            seq_length=1,
+            micro_batch_size=1,
+            forward_only=False,
+        )
+        return sum(float(report["lm loss"][0]) for report in reports)
+
     def replay(self, tree: ReplayTree, plan: ReplayPlan | BlockPlan) -> tuple[float, float]:
         """Forward and backward one tree; returns the wall time and this rank's loss."""
         torch.distributed.barrier()
         torch.cuda.synchronize()
         start = time.perf_counter()
-        result = self.engine.run(tree, plan, loss_scale=self.group_size / tree.target_count)
+        loss = self.run(tree, plan)
         torch.cuda.synchronize()
-        return time.perf_counter() - start, result.loss
+        return time.perf_counter() - start, loss
 
     def step(self, tree: ReplayTree, plan: ReplayPlan | BlockPlan) -> dict[str, float]:
         """One training step; returns its measurements reduced over all ranks."""
@@ -223,7 +270,7 @@ class Trainer:
         start = time.perf_counter()
         self.model.zero_grad_buffer()
         self.optimizer.zero_grad()
-        result = self.engine.run(tree, plan, loss_scale=self.group_size / tree.target_count)
+        loss = self.run(tree, plan)
         torch.cuda.synchronize()
         replayed = time.perf_counter()
         finalize_model_grads([self.model])
@@ -238,7 +285,7 @@ class Trainer:
         slowest = self._reduce([end - start, replayed - start], torch.distributed.ReduceOp.MAX)
         summed = self._reduce(
             [
-                result.loss,
+                loss,
                 timers.forward_seconds,
                 timers.backward_seconds,
                 traffic.bytes_sent,
@@ -484,6 +531,12 @@ def main() -> None:
         action="store_true",
         help="run all forwards of a tree before its backwards, so that pipeline stages overlap",
     )
+    parser.add_argument(
+        "--schedule",
+        choices=("engine", "megatron"),
+        default="engine",
+        help="who runs the passes: the replay engine, or Megatron's forward-backward function",
+    )
     parser.add_argument("--block-tokens", type=int, default=512)
     parser.add_argument("--lr", type=float, default=1e-6)
     parser.add_argument("--max-length", type=int, default=1 << 19)
@@ -571,6 +624,7 @@ def main() -> None:
                     "ranks": trainer.world_ranks,
                     "pipeline_stages": arguments.pipeline_stages,
                     "overlap_passes": arguments.overlap_passes,
+                    "schedule": arguments.schedule,
                     "strategy": strategy,
                     "plans": sorted({step["plan"] for step in steps}),
                     "step_seconds": _mean(kept, "step_seconds"),

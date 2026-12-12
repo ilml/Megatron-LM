@@ -512,9 +512,18 @@ class ReplayPlanner:
         return PlanEstimate(scale * (prefill + replay), scale * prefill, scale * replay, peak)
 
 
-def flattened_ring_plan(degree: int, zigzag: bool = True) -> ReplayPlan:
-    """Ring context parallelism over flattened prompt-response pairs, without prompt reuse."""
-    return ReplayPlan(degree, ReplayPrimitive.RING, 0, 1, (), zigzag)
+def flattened_ring_plan(
+    degree: int, zigzag: bool = True, trajectories_per_pass: int = 0
+) -> ReplayPlan:
+    """Ring context parallelism over flattened prompt-response pairs, without prompt reuse.
+
+    Args:
+        degree: Number of ranks on the ring.
+        zigzag: Whether sequences are sharded in zigzag order.
+        trajectories_per_pass: Trajectories per forward-backward pass, like a micro-batch
+            size; zero runs every trajectory in one pass.
+    """
+    return ReplayPlan(degree, ReplayPrimitive.RING, 0, 1, (), zigzag, trajectories_per_pass)
 
 
 def prompt_reuse_ring_plan(

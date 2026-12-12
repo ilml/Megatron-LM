@@ -9,7 +9,9 @@ attention time, the prefill and replay time, the communication volume and the pl
 time of each strategy.
 
 Strategies:
-  mega_n         flattened prompt-response pairs on a ring, no prompt reuse
+  mega_n         flattened prompt-response pairs on a ring, one trajectory per pass (a
+                 micro-batch of one sequence), no prompt reuse
+  mega_n_batched the same with all trajectories in one pass
   mega_r         prompt prefilled once, all responses on one ring
   dcp            prompt held once, block-level placement, direct key-value exchange
   tree_cp        planner-selected plan
@@ -64,7 +66,16 @@ MODELS = {
     "tiny": (4, 256, 8, 2, 1024, 4096, 10000),
 }
 HEAD_DIM = {"tiny": 32}
-STRATEGIES = ("mega_n", "mega_r", "dcp", "tree_cp", "tree_cp_n", "tree_cp_ring", "tree_cp_moveq")
+STRATEGIES = (
+    "mega_n",
+    "mega_r",
+    "dcp",
+    "tree_cp",
+    "tree_cp_n",
+    "tree_cp_ring",
+    "tree_cp_moveq",
+    "mega_n_batched",
+)
 
 
 def build_model(name: str, max_length: int, rope_fusion: bool) -> tuple[GPTModel, AttentionShape]:
@@ -137,12 +148,8 @@ class Trainer:
             ddp_config=DistributedDataParallelConfig(grad_reduce_in_fp32=True),
             module=model,
         )
-        self.optimizer = get_megatron_optimizer(
-            OptimizerConfig(
-                optimizer="adam", lr=arguments.lr, weight_decay=0.0, bf16=True, clip_grad=1.0
-            ),
-            [self.model],
-        )
+        self.learning_rate = arguments.lr
+        self.optimizer = self._optimizer()
         neighbors = None
         if stages > 1:
             neighbors = PipelineNeighbors(
@@ -152,6 +159,25 @@ class Trainer:
             )
         self.engine = TreeReplayEngine(model, self.group, neighbors)
         self.world_ranks = torch.distributed.get_world_size()
+
+    def _optimizer(self):
+        return get_megatron_optimizer(
+            OptimizerConfig(
+                optimizer="adam", lr=self.learning_rate, weight_decay=0.0, bf16=True, clip_grad=1.0
+            ),
+            [self.model],
+        )
+
+    def snapshot(self) -> list[torch.Tensor]:
+        """Copies of the parameters, to restart training from the same point."""
+        return [parameter.detach().clone() for parameter in self.model.parameters()]
+
+    def restore(self, snapshot: list[torch.Tensor]) -> None:
+        """Reset the parameters to a snapshot and the optimizer to its initial state."""
+        with torch.no_grad():
+            for parameter, saved in zip(self.model.parameters(), snapshot):
+                parameter.copy_(saved)
+        self.optimizer = self._optimizer()
 
     def check_replicas(self) -> None:
         """Fail unless every rank of the group holds the same parameters."""
@@ -364,6 +390,8 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
     replay = tree.replay_lengths
     start = time.perf_counter()
     if strategy == "mega_n":
+        plan = flattened_ring_plan(ranks, trajectories_per_pass=1)
+    elif strategy == "mega_n_batched":
         plan = flattened_ring_plan(ranks)
     elif strategy == "mega_r":
         plan = prompt_reuse_ring_plan(ranks, replay)
@@ -407,20 +435,30 @@ def describe(plan: ReplayPlan | BlockPlan) -> str:
     """Short label of a plan."""
     if isinstance(plan, BlockPlan):
         return f"blocks(d={plan.degree})"
-    return f"{plan.primitive.value}(d={plan.degree},b={plan.rounds},s={plan.lanes})"
+    label = f"{plan.primitive.value}(d={plan.degree},b={plan.rounds},s={plan.lanes})"
+    if plan.trajectories_per_pass:
+        label += f"/{plan.trajectories_per_pass} per pass"
+    return label
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", choices=sorted(MODELS), default="qwen2.5-7b")
     parser.add_argument("--pipeline-stages", type=int, default=1)
-    parser.add_argument("--workload", type=Path, required=True, help="from build_workloads.py")
+    parser.add_argument(
+        "--workloads", type=Path, nargs="+", required=True, help="from build_workloads.py"
+    )
     parser.add_argument("--budgets", type=int, nargs="+", required=True)
     parser.add_argument("--group-size", type=int, default=8)
     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=STRATEGIES[:4])
     parser.add_argument("--steps", type=int, default=4, help="measured steps per strategy")
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--breakdown-steps", type=int, default=2, help="extra timed steps")
+    parser.add_argument(
+        "--restart-per-strategy",
+        action="store_true",
+        help="start every strategy from the same parameters, to compare loss trajectories",
+    )
     parser.add_argument("--block-tokens", type=int, default=512)
     parser.add_argument("--lr", type=float, default=1e-6)
     parser.add_argument("--max-length", type=int, default=1 << 19)
@@ -442,6 +480,8 @@ def main() -> None:
     model_parallel_cuda_manual_seed(1234)
     trainer = Trainer(arguments)
     trainer.check_replicas()
+    # One step on a small tree allocates the optimizer state before memory is measured.
+    trainer.step(random_tree(64, [9, 9], trainer.vocabulary, seed=0), flattened_ring_plan(1))
 
     if arguments.profile is not None and arguments.profile.exists():
         profile = ClusterProfile(**json.loads(arguments.profile.read_text()))
@@ -454,83 +494,92 @@ def main() -> None:
     if rank == 0:
         print(f"profile: {profile}", flush=True)
 
-    workload = json.loads(arguments.workload.read_text())
     records = []
-    for budget in arguments.budgets:
-        trees = [
-            random_tree(entry["prompt_length"], entry["response_lengths"], trainer.vocabulary, seed)
-            for seed, entry in enumerate(workload["trees"])
-            if entry["budget"] == budget and entry["group_size"] == arguments.group_size
-        ]
-        if not trees:
-            raise ValueError(f"The workload has no tree for budget {budget}.")
-        for strategy in arguments.strategies:
-            plans = [
-                make_plan(strategy, trainer, profile, tree, arguments.block_tokens)
-                for tree in trees
+    initial = trainer.snapshot() if arguments.restart_per_strategy else None
+    for path in arguments.workloads:
+        workload = json.loads(path.read_text())
+        for budget in arguments.budgets:
+            trees = [
+                random_tree(
+                    entry["prompt_length"], entry["response_lengths"], trainer.vocabulary, seed
+                )
+                for seed, entry in enumerate(workload["trees"])
+                if entry["budget"] == budget and entry["group_size"] == arguments.group_size
             ]
-            steps = []
-            total = arguments.warmup + arguments.steps + arguments.breakdown_steps
-            for index in range(total):
-                timed = index >= arguments.warmup + arguments.steps
-                trainer.set_timed(timed)
-                tree, (plan, solve_seconds) = trees[index % len(trees)], plans[index % len(trees)]
-                torch.cuda.reset_peak_memory_stats()
-                measured = trainer.step(tree, plan)
-                measured.update(
-                    timed=timed,
-                    warmup=index < arguments.warmup,
-                    plan=describe(plan),
-                    solve_seconds=solve_seconds,
-                    prompt_length=tree.prompt_length,
-                    response_length=tree.response_lengths[0],
-                )
-                steps.append(measured)
-            kept = [step for step in steps if not step["warmup"] and not step["timed"]]
-            timed_steps = [step for step in steps if step["timed"]] or kept
-            record = {
-                "dataset": workload["dataset"],
-                "model": arguments.model,
-                "budget": budget,
-                "group_size": arguments.group_size,
-                "ranks": trainer.world_ranks,
-                "pipeline_stages": arguments.pipeline_stages,
-                "strategy": strategy,
-                "plans": sorted({step["plan"] for step in steps}),
-                "step_seconds": _mean(kept, "step_seconds"),
-                "replay_tree_seconds": _mean(kept, "replay_tree_seconds"),
-                "solve_seconds": _mean(steps, "solve_seconds"),
-                "ring_bytes": _mean(kept, "ring_bytes"),
-                "reduction_bytes": _mean(kept, "reduction_bytes"),
-                "loss": _mean(kept, "loss"),
-                "mean_peak_memory_bytes": _mean(kept, "mean_peak_memory_bytes"),
-                "steps": steps,
-            }
-            for key in (
-                "attention_forward_seconds",
-                "attention_backward_seconds",
-                "communication_seconds",
-                "prefill_seconds",
-                "replay_seconds",
-                "fused_seconds",
-            ):
-                record[key] = _mean(timed_steps, key)
-            records.append(record)
-            if rank == 0:
-                print(
-                    f"{workload['dataset']} budget={budget} {strategy}: "
-                    f"step {record['step_seconds']:.3f} s, plans {record['plans']}, "
-                    f"attention {record['attention_forward_seconds']:.3f}"
-                    f"+{record['attention_backward_seconds']:.3f} s, "
-                    f"ring {record['ring_bytes'] / 2**30:.2f} GiB",
-                    flush=True,
-                )
-                arguments.output.parent.mkdir(parents=True, exist_ok=True)
-                arguments.output.write_text(
-                    json.dumps(
-                        {"profile": dataclasses.asdict(profile), "records": records}, indent=1
+            if not trees:
+                raise ValueError(f"The workload has no tree for budget {budget}.")
+            for strategy in arguments.strategies:
+                if initial is not None:
+                    trainer.restore(initial)
+                plans = [
+                    make_plan(strategy, trainer, profile, tree, arguments.block_tokens)
+                    for tree in trees
+                ]
+                steps = []
+                total = arguments.warmup + arguments.steps + arguments.breakdown_steps
+                for index in range(total):
+                    timed = index >= arguments.warmup + arguments.steps
+                    trainer.set_timed(timed)
+                    tree, (plan, solve_seconds) = (
+                        trees[index % len(trees)],
+                        plans[index % len(trees)],
                     )
-                )
+                    torch.cuda.reset_peak_memory_stats()
+                    measured = trainer.step(tree, plan)
+                    measured.update(
+                        timed=timed,
+                        warmup=index < arguments.warmup,
+                        plan=describe(plan),
+                        solve_seconds=solve_seconds,
+                        prompt_length=tree.prompt_length,
+                        response_length=tree.response_lengths[0],
+                    )
+                    steps.append(measured)
+                kept = [step for step in steps if not step["warmup"] and not step["timed"]]
+                timed_steps = [step for step in steps if step["timed"]] or kept
+                record = {
+                    "dataset": workload["dataset"],
+                    "model": arguments.model,
+                    "budget": budget,
+                    "group_size": arguments.group_size,
+                    "ranks": trainer.world_ranks,
+                    "pipeline_stages": arguments.pipeline_stages,
+                    "strategy": strategy,
+                    "plans": sorted({step["plan"] for step in steps}),
+                    "step_seconds": _mean(kept, "step_seconds"),
+                    "replay_tree_seconds": _mean(kept, "replay_tree_seconds"),
+                    "solve_seconds": _mean(steps, "solve_seconds"),
+                    "ring_bytes": _mean(kept, "ring_bytes"),
+                    "reduction_bytes": _mean(kept, "reduction_bytes"),
+                    "loss": _mean(kept, "loss"),
+                    "mean_peak_memory_bytes": _mean(kept, "mean_peak_memory_bytes"),
+                    "steps": steps,
+                }
+                for key in (
+                    "attention_forward_seconds",
+                    "attention_backward_seconds",
+                    "communication_seconds",
+                    "prefill_seconds",
+                    "replay_seconds",
+                    "fused_seconds",
+                ):
+                    record[key] = _mean(timed_steps, key)
+                records.append(record)
+                if rank == 0:
+                    print(
+                        f"{workload['dataset']} budget={budget} {strategy}: "
+                        f"step {record['step_seconds']:.3f} s, plans {record['plans']}, "
+                        f"attention {record['attention_forward_seconds']:.3f}"
+                        f"+{record['attention_backward_seconds']:.3f} s, "
+                        f"ring {record['ring_bytes'] / 2**30:.2f} GiB",
+                        flush=True,
+                    )
+                    arguments.output.parent.mkdir(parents=True, exist_ok=True)
+                    arguments.output.write_text(
+                        json.dumps(
+                            {"profile": dataclasses.asdict(profile), "records": records}, indent=1
+                        )
+                    )
     torch.distributed.barrier()
     torch.distributed.destroy_process_group()
 

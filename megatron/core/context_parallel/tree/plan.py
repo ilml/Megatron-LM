@@ -33,9 +33,9 @@ class ReplayPlan:
     """Plan ``(d, primitive, (b, s), X)`` of one replay tree.
 
     The first ``degree`` ranks of the context-parallel group execute the tree. A fused plan
-    (``rounds == 0``) runs prompt and responses together. A split plan prefills the prompt
-    once and then replays the responses in ``rounds`` sequential rounds of ``lanes``
-    concurrent lanes; each lane is ``degree // lanes`` consecutive ranks.
+    (``rounds == 0``) runs prompt and responses together, as flattened trajectories. A split
+    plan prefills the prompt once and then replays the responses in ``rounds`` sequential
+    rounds of ``lanes`` concurrent lanes; each lane is ``degree // lanes`` consecutive ranks.
     """
 
     degree: int
@@ -56,10 +56,15 @@ class ReplayPlan:
     zigzag: bool = True
     """Whether a sequence is sharded over its lane in zigzag order instead of contiguously."""
 
+    trajectories_per_pass: int = 0
+    """Fused plan only: trajectories per pass, like a micro-batch size; zero for one pass."""
+
     def __post_init__(self) -> None:
         if self.degree < 1 or self.lanes < 1 or self.degree % self.lanes != 0:
             raise ValueError("The number of lanes must divide the degree.")
         fused = self.primitive is ReplayPrimitive.RING
+        if self.trajectories_per_pass < 0 or (self.trajectories_per_pass and not fused):
+            raise ValueError("Only the fused ring plan splits trajectories into passes.")
         if fused != (self.rounds == 0):
             raise ValueError("Exactly the fused ring plan has zero replay rounds.")
         if fused and (self.lanes != 1 or self.placement):
@@ -127,16 +132,22 @@ def _check_lengths(lengths: tuple[int, ...], plan: ReplayPlan, branches: int) ->
         raise ValueError("A split plan must place every branch with replay tokens exactly once.")
 
 
-def fused_layout(
+def fused_layouts(
     prompt_length: int, replay_lengths: tuple[int, ...], plan: ReplayPlan, group_size: int
-) -> PassLayout:
-    """Ownership of the fused pass: each trajectory is one sequence on all ranks."""
-    ownership = _empty_ownership(group_size)
-    for branch, replay_length in enumerate(replay_lengths):
-        shards = shard_sequence(branch, 0, prompt_length + replay_length, plan.degree, plan.zigzag)
-        for rank, segments in enumerate(shards):
-            ownership[rank].extend(segments)
-    return PassLayout(_freeze(ownership), (tuple(range(plan.degree)),))
+) -> list[PassLayout]:
+    """Ownership of the fused passes: each trajectory is one sequence on all ranks."""
+    branches = len(replay_lengths)
+    per_pass = plan.trajectories_per_pass or branches
+    layouts = []
+    for first in range(0, branches, per_pass):
+        ownership = _empty_ownership(group_size)
+        for branch in range(first, min(first + per_pass, branches)):
+            length = prompt_length + replay_lengths[branch]
+            shards = shard_sequence(branch, 0, length, plan.degree, plan.zigzag)
+            for rank, segments in enumerate(shards):
+                ownership[rank].extend(segments)
+        layouts.append(PassLayout(_freeze(ownership), (tuple(range(plan.degree)),)))
+    return layouts
 
 
 def prefill_layout(prompt_length: int, plan: ReplayPlan, group_size: int) -> PassLayout:

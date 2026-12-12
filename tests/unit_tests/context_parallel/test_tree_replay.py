@@ -211,6 +211,7 @@ def _plans(world, tree):
     half = max(world // 2, 1)
     return {
         "flattened_ring": flattened_ring_plan(world),
+        "flattened_ring_micro_batches": flattened_ring_plan(world, trajectories_per_pass=2),
         "prompt_reuse_ring": prompt_reuse_ring_plan(world, replay),
         # One rank per lane, two rounds: every branch stays on one rank.
         "lane_rings": ReplayPlan(
@@ -255,7 +256,16 @@ def _summed(values, group):
 
 
 @pytest.mark.parametrize(
-    "name", ["flattened_ring", "prompt_reuse_ring", "lane_rings", "move_q", "blocks", "planned"]
+    "name",
+    [
+        "flattened_ring",
+        "flattened_ring_micro_batches",
+        "prompt_reuse_ring",
+        "lane_rings",
+        "move_q",
+        "blocks",
+        "planned",
+    ],
 )
 def test_engine_reproduces_flattened_training(name):
     """Loss and parameter gradients of every plan equal those of flattened trajectories."""
@@ -284,7 +294,7 @@ def test_engine_reproduces_flattened_training(name):
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("name", ["prompt_reuse_ring", "move_q"])
+@pytest.mark.parametrize("name", ["flattened_ring_micro_batches", "prompt_reuse_ring", "move_q"])
 def test_engine_reproduces_flattened_training_across_pipeline_stages(name):
     """Two pipeline stages that exchange activations give the gradients of the whole model."""
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() % 2 != 0:

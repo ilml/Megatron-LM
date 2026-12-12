@@ -15,7 +15,7 @@ from megatron.core.context_parallel.tree.plan import (
     ReplayPlan,
     ReplayPrimitive,
     block_layout,
-    fused_layout,
+    fused_layouts,
     prefill_layout,
     replay_layouts,
 )
@@ -186,12 +186,18 @@ class TreeReplayEngine:
         result = ReplayResult()
         if self.rank >= plan.degree:
             return result
-        first, *rounds = self._passes(tree, plan)
+        first, *later = self._passes(tree, plan)
+        # A prefill pass stays open while the replay passes read its key-values and leave
+        # gradients on them; its backward runs last. Any other pass is closed at once.
+        prefill = first.record_cache is not None
         self._timed(first, self._forward, first, tree, plan, loss_scale, result)
-        for step in rounds:
+        if not prefill:
+            self._timed(first, self._backward, first)
+        for step in later:
             self._timed(step, self._forward, step, tree, plan, loss_scale, result)
             self._timed(step, self._backward, step)
-        self._timed(first, self._backward, first)
+        if prefill:
+            self._timed(first, self._backward, first)
         return result
 
     def _timed(self, step: _Pass, function, *arguments) -> None:
@@ -212,8 +218,12 @@ class TreeReplayEngine:
             layout = block_layout(plan, self.group_size)
             return [_Pass("fused", layout, self._operation(layout, ExchangeKV))]
         if plan.primitive is ReplayPrimitive.RING:
-            layout = fused_layout(tree.prompt_length, tree.replay_lengths, plan, self.group_size)
-            return [_Pass("fused", layout, self._operation(layout, MoveKVRing))]
+            return [
+                _Pass("fused", layout, self._operation(layout, MoveKVRing))
+                for layout in fused_layouts(
+                    tree.prompt_length, tree.replay_lengths, plan, self.group_size
+                )
+            ]
         cache = PromptKeyValueCache()
         layout = prefill_layout(tree.prompt_length, plan, self.group_size)
         passes = [_Pass("prefill", layout, self._operation(layout, MoveKVRing), record_cache=cache)]

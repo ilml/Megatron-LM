@@ -25,6 +25,7 @@ Strategies:
 and exchange activations between the pipeline stages itself. ``--schedule megatron`` hands
 the trees to Megatron's forward-backward function (``get_forward_backward_func``): a tree is
 one micro-batch, and ``mega_n`` becomes one micro-batch per trajectory in the 1F1B order.
+With ``--trees-per-step`` above 1 the pipeline stages work on different trees at the same time.
 
 Launch with ``python -m torch.distributed.run``; the world size must be a multiple of
 ``--pipeline-stages``.
@@ -223,28 +224,39 @@ class Trainer:
         self.engine.communication.reset()
         self.engine.phases.reset()
 
-    def run(self, tree: ReplayTree, plan: ReplayPlan | BlockPlan) -> float:
-        """Forward and backward one tree under the schedule; returns this rank's loss sum."""
+    def run(self, trees: list[tuple[ReplayTree, ReplayPlan | BlockPlan]]) -> float:
+        """Forward and backward the trees of a step under the schedule.
+
+        The loss of the step is the mean token loss over its trees. Returns this rank's loss sum.
+        """
+        targets = sum(tree.target_count for tree, _ in trees)
         if self.forward_step is None:
-            return self.engine.run(tree, plan, loss_scale=self.group_size / tree.target_count).loss
-        batches = [(tree, plan, 1.0 / tree.target_count)]
-        if isinstance(plan, ReplayPlan) and plan.trajectories_per_pass:
-            # Flattened trajectories are micro-batches of their own, as Megatron trains them.
-            size = plan.trajectories_per_pass
-            whole = dataclasses.replace(plan, trajectories_per_pass=0)
-            parts = [
-                ReplayTree(
-                    tree.prompt,
-                    tree.responses[first : first + size],
-                    tree.weights[first : first + size],
-                )
-                for first in range(0, len(tree.responses), size)
-            ]
-            # The schedule averages over the micro-batches.
-            batches = [(part, whole, len(parts) / tree.target_count) for part in parts]
+            scale = self.group_size / targets
+            return sum(self.engine.run(tree, plan, loss_scale=scale).loss for tree, plan in trees)
+        batches = []
+        for tree, plan in trees:
+            if isinstance(plan, ReplayPlan) and plan.trajectories_per_pass:
+                # Flattened trajectories are micro-batches of their own, as Megatron trains them.
+                size = plan.trajectories_per_pass
+                whole = dataclasses.replace(plan, trajectories_per_pass=0)
+                batches += [
+                    (
+                        ReplayTree(
+                            tree.prompt,
+                            tree.responses[first : first + size],
+                            tree.weights[first : first + size],
+                        ),
+                        whole,
+                    )
+                    for first in range(0, len(tree.responses), size)
+                ]
+            else:
+                batches.append((tree, plan))
+        # The schedule averages over the micro-batches.
+        scale = len(batches) / targets
         reports = self.forward_backward(
             forward_step_func=self.forward_step,
-            data_iterator=iter(batches),
+            data_iterator=iter([(tree, plan, scale) for tree, plan in batches]),
             model=[self.model],
             num_microbatches=len(batches),
             seq_length=1,
@@ -258,19 +270,19 @@ class Trainer:
         torch.distributed.barrier()
         torch.cuda.synchronize()
         start = time.perf_counter()
-        loss = self.run(tree, plan)
+        loss = self.run([(tree, plan)])
         torch.cuda.synchronize()
         return time.perf_counter() - start, loss
 
-    def step(self, tree: ReplayTree, plan: ReplayPlan | BlockPlan) -> dict[str, float]:
-        """One training step; returns its measurements reduced over all ranks."""
+    def step(self, trees: list[tuple[ReplayTree, ReplayPlan | BlockPlan]]) -> dict[str, float]:
+        """One training step on trees with their plans; returns its measurements over all ranks."""
         self.reset_counters()
         torch.distributed.barrier()
         torch.cuda.synchronize()
         start = time.perf_counter()
         self.model.zero_grad_buffer()
         self.optimizer.zero_grad()
-        loss = self.run(tree, plan)
+        loss = self.run(trees)
         torch.cuda.synchronize()
         replayed = time.perf_counter()
         finalize_model_grads([self.model])
@@ -303,7 +315,7 @@ class Trainer:
         return {
             "step_seconds": slowest[0],
             "replay_tree_seconds": slowest[1],
-            "loss": summed[0] / tree.target_count,
+            "loss": summed[0] / sum(tree.target_count for tree, _ in trees),
             "attention_forward_seconds": summed[1] / ranks,
             "attention_backward_seconds": summed[2] / ranks,
             "ring_bytes": summed[3],
@@ -537,6 +549,12 @@ def main() -> None:
         default="engine",
         help="who runs the passes: the replay engine, or Megatron's forward-backward function",
     )
+    parser.add_argument(
+        "--trees-per-step",
+        type=int,
+        default=1,
+        help="trees replayed per optimizer step; the micro-batches of --schedule megatron",
+    )
     parser.add_argument("--block-tokens", type=int, default=512)
     parser.add_argument("--lr", type=float, default=1e-6)
     parser.add_argument("--max-length", type=int, default=1 << 19)
@@ -559,7 +577,7 @@ def main() -> None:
     trainer = Trainer(arguments)
     trainer.check_replicas()
     # One step on a small tree allocates the optimizer state before memory is measured.
-    trainer.step(random_tree(64, [9, 9], trainer.vocabulary, seed=0), flattened_ring_plan(1))
+    trainer.step([(random_tree(64, [9, 9], trainer.vocabulary, seed=0), flattened_ring_plan(1))])
 
     if arguments.profile is not None and arguments.profile.exists():
         profile = ClusterProfile(**json.loads(arguments.profile.read_text()))
@@ -598,18 +616,23 @@ def main() -> None:
                 for index in range(total):
                     timed = index >= arguments.warmup + arguments.steps
                     trainer.set_timed(timed)
-                    tree, (plan, solve_seconds, estimate) = (
-                        trees[index % len(trees)],
-                        plans[index % len(trees)],
-                    )
+                    # The trees of a step; the plan and lengths recorded are those of the first.
+                    chosen = [
+                        (index * arguments.trees_per_step + offset) % len(trees)
+                        for offset in range(arguments.trees_per_step)
+                    ]
+                    tree, (plan, _, _) = trees[chosen[0]], plans[chosen[0]]
+                    estimates = [plans[which][2] for which in chosen]
                     torch.cuda.reset_peak_memory_stats()
-                    measured = trainer.step(tree, plan)
+                    measured = trainer.step([(trees[which], plans[which][0]) for which in chosen])
                     measured.update(
                         timed=timed,
                         warmup=index < arguments.warmup,
                         plan=describe(plan),
-                        solve_seconds=solve_seconds,
-                        estimated_replay_seconds=estimate,
+                        solve_seconds=sum(plans[which][1] for which in chosen),
+                        estimated_replay_seconds=(
+                            None if None in estimates else sum(estimates)  # only planner plans
+                        ),
                         prompt_length=tree.prompt_length,
                         response_length=tree.response_lengths[0],
                     )
@@ -625,6 +648,7 @@ def main() -> None:
                     "pipeline_stages": arguments.pipeline_stages,
                     "overlap_passes": arguments.overlap_passes,
                     "schedule": arguments.schedule,
+                    "trees_per_step": arguments.trees_per_step,
                     "strategy": strategy,
                     "plans": sorted({step["plan"] for step in steps}),
                     "step_seconds": _mean(kept, "step_seconds"),

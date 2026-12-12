@@ -156,7 +156,9 @@ prompt-response corpora:
   the same parameters, which makes the loss trajectories comparable.
   `--schedule megatron` runs the trees through Megatron's forward-backward function instead
   of the engine's own pass loop; `mega_n` then is one micro-batch per trajectory in the 1F1B
-  order.
+  order. `--trees-per-step` replays several trees per optimizer step: under Megatron's
+  schedule they are the micro-batches of the step, and the pipeline stages work on different
+  trees at the same time.
 - `planner_benchmark.py` times the planner and block-level placement against the tree size.
 
 | Strategy | Plan |

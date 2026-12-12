@@ -386,10 +386,10 @@ class ReplayPlanner:
         """Communication of a key-value ring whose ranks each hold ``tokens / ranks`` rows."""
         if ranks == 1:
             return 0.0
-        # Forward and backward each rotate the bundle ranks - 1 times; backward then returns
-        # the gradient of every visiting bundle to its owner in one exchange.
+        # Forward rotates the bundle ranks - 1 times; backward rotates bundle and gradient
+        # ranks - 1 times and returns the gradient once.
         steps = ranks - 1
-        sent = 3 * steps * tokens / ranks * self.shape.kv_token_bytes
+        sent = (3 * steps + 1) * tokens / ranks * self.shape.kv_token_bytes
         return self.shape.layers * (
             self.profile.kv_byte_seconds * sent + self.profile.exchange_seconds * (2 * steps + 1)
         )

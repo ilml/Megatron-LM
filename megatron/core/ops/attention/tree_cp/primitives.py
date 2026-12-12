@@ -233,8 +233,8 @@ class MoveKVRing:
         self.previous_rank = lane[(position - 1) % len(lane)]
         self.tokens = layout.token_count(rank)
         # The bundle this rank holds at each step: its own, then those of the ranks before it.
-        self.origins = [lane[(position - step) % len(lane)] for step in range(len(lane))]
-        self.bundle_rows = [layout.bundle_count(origin) for origin in self.origins]
+        origins = [lane[(position - step) % len(lane)] for step in range(len(lane))]
+        self.bundle_rows = [layout.bundle_count(origin) for origin in origins]
         self.calls = [
             plan_kernel_calls(
                 layout.tokens[rank],
@@ -244,20 +244,7 @@ class MoveKVRing:
                 same_lane=True,
                 device=device,
             )
-            for origin in self.origins
-        ]
-        # Ranks whose queries read this rank's bundle and so return a gradient for it.
-        self.readers = [
-            peer
-            for peer in lane
-            if peer != rank
-            and plan_kernel_calls(
-                layout.tokens[peer],
-                layout.tokens[rank],
-                layout.prompt_count(rank),
-                same_rank=False,
-                same_lane=True,
-            )
+            for origin in origins
         ]
 
     def _rotate(self, bundle: Tensor, step: int) -> tuple[PendingExchange | None, Tensor | None]:
@@ -294,35 +281,36 @@ class MoveKVRing:
         grad_query = torch.zeros_like(query)
         bundle = _bundle(key, value, prompt_key, prompt_value)
         grad_bundle = torch.zeros_like(bundle)
-        # The bundles rotate as in the forward pass. The gradient of each visiting bundle
-        # stays here until the ring is done and then returns straight to the bundle's owner.
-        returned = []
-        grad_visiting = grad_bundle
+        steps = len(self.calls)
         for step, calls in enumerate(self.calls):
-            pending, incoming = self._rotate(bundle, step)
-            if calls:
-                self.kernels.backpropagate(
-                    calls,
-                    grad_output,
-                    query,
-                    bundle[0],
-                    bundle[1],
-                    output,
-                    log_sum_exp,
-                    grad_query,
-                    grad_visiting[0],
-                    grad_visiting[1],
+            self.kernels.backpropagate(
+                calls,
+                grad_output,
+                query,
+                bundle[0],
+                bundle[1],
+                output,
+                log_sum_exp,
+                grad_query,
+                grad_bundle[0],
+                grad_bundle[1],
+            )
+            if steps == 1:
+                break
+            # The bundle travels with its gradient. After the last step only the gradient is
+            # still needed: it returns to the rank that owns the bundle.
+            rows = self.bundle_rows[(step + 1) % steps]
+            if step + 1 < steps:
+                outgoing = torch.cat([bundle, grad_bundle])
+                incoming = bundle.new_empty((4, rows, *bundle.shape[2:]))
+                self.link.exchange([(self.next_rank, outgoing)], [(self.previous_rank, incoming)])
+                bundle, grad_bundle = incoming[:2], incoming[2:]
+            else:
+                incoming = bundle.new_empty((2, rows, *bundle.shape[2:]))
+                self.link.exchange(
+                    [(self.next_rank, grad_bundle)], [(self.previous_rank, incoming)]
                 )
-                if step > 0:
-                    returned.append((self.origins[step], grad_visiting))
-            self.link.end(pending)
-            if incoming is not None:
-                bundle = incoming
-                grad_visiting = torch.zeros_like(incoming) if self.calls[step + 1] else None
-        buffers = [(reader, torch.empty_like(grad_bundle)) for reader in self.readers]
-        self.link.exchange(returned, buffers)
-        for _, buffer in buffers:
-            grad_bundle += buffer
+                grad_bundle = incoming
         grads = _split_bundle_grad(grad_bundle, self.tokens, prompt_key is not None)
         self.kernels.timers.backward_seconds += self.kernels.now() - start
         return (grad_query, *grads)

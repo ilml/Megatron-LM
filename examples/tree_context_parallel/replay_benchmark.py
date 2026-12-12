@@ -27,6 +27,7 @@ import argparse
 import dataclasses
 import json
 import os
+import statistics
 import time
 from pathlib import Path
 
@@ -241,6 +242,7 @@ class Trainer:
                 phases.replay_seconds,
                 phases.fused_seconds,
                 torch.cuda.max_memory_allocated(),
+                traffic.reduction_seconds,
             ],
             torch.distributed.ReduceOp.SUM,
         )
@@ -258,6 +260,7 @@ class Trainer:
             "replay_seconds": summed[7] / ranks,
             "fused_seconds": summed[8] / ranks,
             "mean_peak_memory_bytes": summed[9] / ranks,
+            "reduction_seconds": summed[10] / ranks,
         }
 
     @staticmethod
@@ -547,6 +550,7 @@ def main() -> None:
                     "strategy": strategy,
                     "plans": sorted({step["plan"] for step in steps}),
                     "step_seconds": _mean(kept, "step_seconds"),
+                    "median_step_seconds": statistics.median(step["step_seconds"] for step in kept),
                     "replay_tree_seconds": _mean(kept, "replay_tree_seconds"),
                     "solve_seconds": _mean(steps, "solve_seconds"),
                     "ring_bytes": _mean(kept, "ring_bytes"),
@@ -559,6 +563,7 @@ def main() -> None:
                     "attention_forward_seconds",
                     "attention_backward_seconds",
                     "communication_seconds",
+                    "reduction_seconds",
                     "prefill_seconds",
                     "replay_seconds",
                     "fused_seconds",

@@ -101,6 +101,29 @@ The default `ClusterProfile` holds placeholder costs. `examples/tree_context_par
 measures a profile for a model and a layout (compute per token and per attention pair, kernel
 call and exchange overheads, bytes per second, memory per token) and stores it as JSON.
 
+## Benchmark
+
+`examples/tree_context_parallel` holds the scripts that compare execution strategies on
+prompt-response corpora:
+
+- `build_workloads.py` tokenizes a corpus into prompt-response pairs and, for every token
+  budget `B = G * (prompt + response)` and group size `G`, keeps the pairs whose length is
+  closest to `B / G`.
+- `replay_benchmark.py` trains on the trees of a workload with one strategy after the other
+  and records the step time, the attention and communication time, the prefill and replay
+  time, the bytes moved and the plans. `--restart-per-strategy` starts every strategy from
+  the same parameters, which makes the loss trajectories comparable.
+- `planner_benchmark.py` times the planner and block-level placement against the tree size.
+
+| Strategy | Plan |
+| --- | --- |
+| `mega_n` | Flattened trajectories on a zigzag ring, one trajectory per forward-backward pass (`flattened_ring_plan(ranks, trajectories_per_pass=1)`) |
+| `mega_n_batched` | The same with all trajectories of the tree in one pass |
+| `mega_r` | Prefill once, then one zigzag ring over all ranks for the responses |
+| `dcp` | Block-level placement, key-values fetched from the ranks that own them, one pass |
+| `tree_cp` | The planner's choice |
+| `tree_cp_n`, `tree_cp_ring`, `tree_cp_moveq` | The planner restricted to one lane per rank, to one ring, or to MoveQ |
+
 ## Limitations
 
 - Causal self-attention without attention dropout, `tensor_model_parallel_size=1`.

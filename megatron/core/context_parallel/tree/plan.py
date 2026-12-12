@@ -1,0 +1,176 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""Execution plans of a replay tree and the token ownership they imply."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+
+from megatron.core.ops.attention.tree_cp.layout import (
+    PROMPT_SEQUENCE,
+    PassLayout,
+    Segment,
+    shard_sequence,
+)
+
+
+class ReplayPrimitive(Enum):
+    """How the attention of a replay plan communicates."""
+
+    RING = "ring"
+    """No prompt reuse: every trajectory is a flat sequence on one key-value ring."""
+
+    TREE_MOVE_KV = "tree_move_kv"
+    """Prompt reuse; key-values rotate inside response-local lanes."""
+
+    MOVE_Q = "move_q"
+    """Prompt reuse; queries rotate to stationary key-values and partial states are reduced."""
+
+
+@dataclass(frozen=True)
+class ReplayPlan:
+    """Plan ``(d, primitive, (b, s), X)`` of one replay tree.
+
+    The first ``degree`` ranks of the context-parallel group execute the tree. A fused plan
+    (``rounds == 0``) runs prompt and responses together. A split plan prefills the prompt
+    once and then replays the responses in ``rounds`` sequential rounds of ``lanes``
+    concurrent lanes; each lane is ``degree // lanes`` consecutive ranks.
+    """
+
+    degree: int
+    """Number of ranks that execute the tree."""
+
+    primitive: ReplayPrimitive
+    """Communication primitive."""
+
+    rounds: int
+    """Replay rounds ``b``; zero for the fused plan."""
+
+    lanes: int
+    """Replay lanes per round ``s``; one for the fused plan."""
+
+    placement: tuple[tuple[tuple[int, ...], ...], ...]
+    """Branch indices replayed by each lane of each round: ``placement[round][lane]``."""
+
+    zigzag: bool = True
+    """Whether a sequence is sharded over its lane in zigzag order instead of contiguously."""
+
+    def __post_init__(self) -> None:
+        if self.degree < 1 or self.lanes < 1 or self.degree % self.lanes != 0:
+            raise ValueError("The number of lanes must divide the degree.")
+        fused = self.primitive is ReplayPrimitive.RING
+        if fused != (self.rounds == 0):
+            raise ValueError("Exactly the fused ring plan has zero replay rounds.")
+        if fused and (self.lanes != 1 or self.placement):
+            raise ValueError("The fused ring plan has one lane and no placement.")
+        if len(self.placement) != self.rounds or any(
+            len(round_lanes) != self.lanes for round_lanes in self.placement
+        ):
+            raise ValueError("The placement needs an entry per round and lane.")
+        if any(not lane for round_lanes in self.placement for lane in round_lanes):
+            raise ValueError("Every lane of every round must replay at least one branch.")
+
+    @property
+    def lane_size(self) -> int:
+        """Ranks per replay lane."""
+        return self.degree // self.lanes
+
+    def lane_ranks(self, lane: int) -> tuple[int, ...]:
+        """Ranks of a replay lane."""
+        return tuple(range(lane * self.lane_size, (lane + 1) * self.lane_size))
+
+    @property
+    def prefill_lanes(self) -> tuple[tuple[int, ...], ...]:
+        """Rank groups that each hold one copy of the prompt.
+
+        TreeMoveKV keeps a copy per replay lane so that a lane's ring is self-contained;
+        MoveQ keeps one copy sharded over all ranks.
+        """
+        if self.primitive is ReplayPrimitive.TREE_MOVE_KV:
+            return tuple(self.lane_ranks(lane) for lane in range(self.lanes))
+        return (tuple(range(self.degree)),)
+
+
+@dataclass(frozen=True)
+class BlockPlan:
+    """Single-pass plan with free placement of token blocks, as in dynamic context parallelism.
+
+    The prompt is held once, as a sequence of its own, and every response branch follows it in
+    the same pass. Any rank may own any segment; attention moves each segment's key-values
+    straight to the ranks that read it (``ExchangeKV``).
+    """
+
+    ownership: tuple[tuple[Segment, ...], ...]
+    """Segments of each executing rank, in packing order. No rank is empty."""
+
+    @property
+    def degree(self) -> int:
+        """Number of ranks that execute the tree."""
+        return len(self.ownership)
+
+
+def _empty_ownership(group_size: int) -> list[list[Segment]]:
+    return [[] for _ in range(group_size)]
+
+
+def _freeze(ownership: list[list[Segment]]) -> tuple[tuple[Segment, ...], ...]:
+    return tuple(tuple(segments) for segments in ownership)
+
+
+def _check_lengths(lengths: tuple[int, ...], plan: ReplayPlan, branches: int) -> None:
+    placed = sorted(
+        branch for round_lanes in plan.placement for lane in round_lanes for branch in lane
+    )
+    expected = [branch for branch in range(branches) if lengths[branch] > 0]
+    if placed != expected:
+        raise ValueError("A split plan must place every branch with replay tokens exactly once.")
+
+
+def fused_layout(
+    prompt_length: int, replay_lengths: tuple[int, ...], plan: ReplayPlan, group_size: int
+) -> PassLayout:
+    """Ownership of the fused pass: each trajectory is one sequence on all ranks."""
+    ownership = _empty_ownership(group_size)
+    for branch, replay_length in enumerate(replay_lengths):
+        shards = shard_sequence(branch, 0, prompt_length + replay_length, plan.degree, plan.zigzag)
+        for rank, segments in enumerate(shards):
+            ownership[rank].extend(segments)
+    return PassLayout(_freeze(ownership), (tuple(range(plan.degree)),))
+
+
+def prefill_layout(prompt_length: int, plan: ReplayPlan, group_size: int) -> PassLayout:
+    """Ownership of the prefill pass: one prompt copy per prefill lane."""
+    ownership = _empty_ownership(group_size)
+    for lane in plan.prefill_lanes:
+        shards = shard_sequence(PROMPT_SEQUENCE, 0, prompt_length, len(lane), plan.zigzag)
+        for rank, segments in zip(lane, shards):
+            ownership[rank].extend(segments)
+    return PassLayout(_freeze(ownership), plan.prefill_lanes)
+
+
+def replay_layouts(
+    prompt_length: int, replay_lengths: tuple[int, ...], plan: ReplayPlan, group_size: int
+) -> list[PassLayout]:
+    """Ownership of each replay round: a lane holds its branches, sharded over its ranks."""
+    _check_lengths(replay_lengths, plan, len(replay_lengths))
+    prompt = prefill_layout(prompt_length, plan, group_size).tokens
+    lanes = tuple(plan.lane_ranks(lane) for lane in range(plan.lanes))
+    layouts = []
+    for round_lanes in plan.placement:
+        ownership = _empty_ownership(group_size)
+        for lane, branches in zip(lanes, round_lanes):
+            for branch in branches:
+                shards = shard_sequence(
+                    branch, prompt_length, replay_lengths[branch], len(lane), plan.zigzag
+                )
+                for rank, segments in zip(lane, shards):
+                    ownership[rank].extend(segments)
+        layouts.append(PassLayout(_freeze(ownership), lanes, prompt))
+    return layouts
+
+
+def block_layout(plan: BlockPlan, group_size: int) -> PassLayout:
+    """Ownership of the single pass of a block plan."""
+    ownership = plan.ownership + ((),) * (group_size - plan.degree)
+    return PassLayout(ownership, (tuple(range(plan.degree)),))

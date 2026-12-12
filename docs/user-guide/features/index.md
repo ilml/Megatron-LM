@@ -23,5 +23,6 @@ Guides for Megatron Core training and inference features.
 - [Tokenizers](tokenizers.md)
 - [Megatron Energon](megatron_energon.md)
 - [Megatron RL](megatron_rl.md)
+- [Tree Context Parallelism for Response Replay](tree_context_parallel.md)
 - [Offline Logits Knowledge Distillation](offline_logits_distillation.md)
 - [Inference User Guide](../../mcore-inference-user-guide.md)

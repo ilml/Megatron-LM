@@ -42,6 +42,9 @@ navigation:
           - page: "Context Parallel Overview"
             path: ./user-guide/features/context_parallel.md
             slug: context-parallel
+          - page: "Tree Context Parallelism for Response Replay"
+            path: ./user-guide/features/tree_context_parallel.md
+            slug: tree-context-parallel
           - page: "Custom Pipeline Model Parallel Layout"
             path: ./user-guide/features/pipeline_parallel_layout.md
             slug: pipeline-parallel-layout

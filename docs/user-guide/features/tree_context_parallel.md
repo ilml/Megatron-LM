@@ -1,0 +1,110 @@
+{/*
+   Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+   NVIDIA CORPORATION and its licensors retain all intellectual property
+   and proprietary rights in and to this software, related documentation
+   and any modifications thereto. Any use, reproduction, disclosure or
+   distribution of this software and related documentation without an express
+   license agreement from NVIDIA CORPORATION is strictly prohibited.
+*/}
+
+# Tree Context Parallelism for Response Replay
+
+The update stage of RL post-training re-evaluates groups of sampled responses under the
+current policy. Every group is a *replay tree*: one prompt shared by `G` response branches.
+Ring context parallelism flattens the tree into `G` prompt-response sequences, so the prompt
+is recomputed, and its key-values are rotated through the ring, once per branch.
+
+Tree context parallelism executes the tree as a tree. It follows
+[AugTree](https://arxiv.org/abs/2609.33133):
+
+- **Prefill once.** One differentiable pass computes the prompt and keeps the prompt
+  key-values of every layer. Replay passes feed response tokens only and read the cached
+  prompt. Each replay backward leaves its gradient on the cached key-values; one final backward
+  carries the sum through the prefill graph, so the gradients are exactly those of the
+  flattened sequences.
+- **TreeMoveKV.** The ranks form lanes. A lane replays whole branches, and key-values rotate
+  only inside the lane. Each lane prefills its own copy of the prompt. Best when responses
+  dominate.
+- **MoveQ.** Prompt key-values stay on the ranks that computed them. Response queries visit
+  the ranks, each rank returns a partial softmax state, and the query owner merges them. Best
+  when the prompt dominates, because queries of short responses are much smaller than the
+  key-values of a long prompt.
+- **Planner.** For every tree an online planner enumerates the degree, the primitive and the
+  replay grid (sequential rounds of concurrent lanes), places the branches on the grid and
+  picks the fastest candidate that fits in memory, including the fused ring fallback for short
+  trees.
+
+## Components
+
+| Component | Location |
+| --- | --- |
+| Block kernels, primitives (`MoveKVRing`, `MoveQ`, `ExchangeKV`), core attention module | `megatron/core/ops/attention/tree_cp` |
+| `ReplayTree`, `ReplayPlan`, `BlockPlan` | `megatron/core/context_parallel/tree/tree.py`, `plan.py` |
+| `ReplayPlanner`, `assign_grid`, baseline plans | `megatron/core/context_parallel/tree/planner.py` |
+| Block-level placement in the style of dynamic context parallelism | `megatron/core/context_parallel/tree/block_placement.py` |
+| `TreeReplayEngine` | `megatron/core/context_parallel/tree/engine.py` |
+| Benchmark and workload builder | `examples/tree_context_parallel` |
+
+## How ranks are used
+
+The model is built with `context_parallel_size=1`. The data-parallel replicas of a pipeline
+stage form the tree context-parallel group: they hold the same parameters and execute one tree
+together. A rank embeds and processes only the tokens the plan gives it, packed into one
+sequence of batch size 1; attention is the only operator that communicates. Summing the
+parameter gradients over the group, which data-parallel gradient synchronization already
+does, gives the gradient of the tree. Tensor parallelism is not supported yet.
+
+With pipeline parallelism every stage runs the same passes. A stage receives the activations
+of a pass from the previous stage, sends its output to the next one, and returns the input
+gradient during the backward of that pass.
+
+## Usage
+
+Swap the core attention of the layer spec and drive the model with the engine:
+
+```python
+from megatron.core.context_parallel.tree.engine import TreeReplayEngine
+from megatron.core.context_parallel.tree.planner import (
+    AttentionShape,
+    ClusterProfile,
+    ReplayPlanner,
+)
+from megatron.core.context_parallel.tree.specs import with_tree_attention
+from megatron.core.context_parallel.tree.tree import ReplayTree
+
+model = GPTModel(
+    config=config,
+    transformer_layer_spec=with_tree_attention(get_gpt_layer_with_transformer_engine_spec()),
+    vocab_size=vocab_size,
+    max_sequence_length=max_sequence_length,
+    position_embedding_type="rope",
+)
+group = parallel_state.get_data_parallel_group()
+engine = TreeReplayEngine(model, group)
+planner = ReplayPlanner(
+    AttentionShape(layers=28, query_heads=28, kv_heads=4, head_dim=128),
+    ClusterProfile(),  # measure one; see below
+    group_size=torch.distributed.get_world_size(group),
+)
+
+tree = ReplayTree(prompt=prompt_ids, responses=response_ids, weights=advantages)
+plan = planner.plan(tree.prompt_length, tree.response_lengths).plan
+result = engine.run(tree, plan, loss_scale=1.0 / tree.target_count)
+# Gradients are on the parameters of every rank: synchronize them and step the optimizer.
+```
+
+Every rank of the group must pass the same tree and the same plan. The loss of a tree is the
+weighted negative log-likelihood of its response tokens; the weight of a branch is, for
+example, its advantage.
+
+The default `ClusterProfile` holds placeholder costs. `examples/tree_context_parallel/replay_benchmark.py`
+measures a profile for a model and a layout (compute per token and per attention pair, kernel
+call and exchange overheads, bytes per second, memory per token) and stores it as JSON.
+
+## Limitations
+
+- Causal self-attention without attention dropout, `tensor_model_parallel_size=1`.
+- The `flash` kernel backend needs FlashAttention 2 (`flash_attn.flash_attn_interface`); the
+  `torch` backend is an eager reference.
+- Plans keep every executing rank non-empty in every pass; the planner lowers the degree for
+  trees that are too short.

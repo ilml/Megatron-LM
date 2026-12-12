@@ -171,10 +171,28 @@ prompt-response corpora:
 | `tree_cp` | The planner's choice |
 | `tree_cp_n`, `tree_cp_ring`, `tree_cp_moveq` | The planner at full degree restricted to as many lanes as there are branches (one per rank at most), to one ring, or to MoveQ |
 
+## Tests
+
+- `tests/unit_tests/ops/test_tree_cp_attention.py`: block kernels and primitives against dense
+  masked attention, outputs and gradients, in float64.
+- `tests/unit_tests/context_parallel/test_tree_replay.py`: the planner, and the engine and the
+  forward step against flattened training, loss and parameter gradients. Run both under
+  `python -m torch.distributed.run --nproc-per-node=<ranks> -m pytest`; the tests adapt to the
+  world size, and those that need a second rank or a second pipeline stage skip without one.
+- `tests/unit_tests/determinism/kernels/test_tree_cp_block_kernels.py`: bit-exact replay of the
+  FlashAttention block kernels.
+- `tests/functional_tests/test_cases/gpt/gpt_tree_cp_replay/test_training.py`: four ranks, two
+  pipeline stages of two replicas, train a small GPT on trees under seven plans, through
+  Megatron's 1F1B function and through the engine's pass loop, and compare every loss
+  trajectory with stock Megatron training of the flattened sequences. It needs no dataset and
+  no golden values:
+  `python -m torch.distributed.run --standalone --nproc-per-node=4 -m tests.functional_tests.test_cases.gpt.gpt_tree_cp_replay.test_training`.
+
 ## Limitations
 
 - Causal self-attention without attention dropout, `tensor_model_parallel_size=1`.
 - The `flash` kernel backend needs FlashAttention 2 (`flash_attn.flash_attn_interface`); the
   `torch` backend is an eager reference.
 - Plans keep every executing rank non-empty in every pass; the planner lowers the degree for
-  trees that are too short.
+  trees that are too short and gives a prefill lane no more ranks than the prompt has tokens
+  (a prompt of five tokens is prefilled on at most five ranks per lane).

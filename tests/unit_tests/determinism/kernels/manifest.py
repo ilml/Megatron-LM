@@ -117,6 +117,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="MTP KD local sum-exp/KL reductions and recomputed student gradient; no teacher gradient.",
     ),
     KernelEntry(
+        name="tree_cp_block_attention",
+        sources=("megatron/core/ops/attention/tree_cp/flash_kernels.py",),
+        tests=(K + "test_tree_cp_block_kernels.py",),
+        kind="external-lib",
+        notes="FlashAttention 2 forward and deterministic backward of one query/key-value "
+        "block with grouped-query heads, causal and full, replayed under contention.",
+    ),
+    KernelEntry(
         name="csa_output_rope_reconstruction",
         sources=("megatron/core/ops/attention/csa/output_rope.py",),
         tests=(K + "test_csa_output_rope.py",),

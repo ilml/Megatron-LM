@@ -13,7 +13,9 @@ Strategies:
                  micro-batch of one sequence), no prompt reuse
   mega_n_batched the same with all trajectories in one pass
   mega_r         prompt prefilled once, all responses on one ring
-  dcp            prompt held once, block-level placement, direct key-value exchange
+  dcp            prompt held once, block-level placement, direct key-value exchange, one pass
+  dcp_split      prompt prefilled once on a ring, response blocks placed and replayed with
+                 direct key-value exchange
   tree_cp        planner-selected plan
   tree_cp_n      TreeMoveKV with as many lanes as there are branches, one per rank at most
   tree_cp_ring   TreeMoveKV with one lane
@@ -76,6 +78,7 @@ STRATEGIES = (
     "tree_cp_ring",
     "tree_cp_moveq",
     "mega_n_batched",
+    "dcp_split",
 )
 
 
@@ -407,7 +410,7 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
         plan = flattened_ring_plan(ranks)
     elif strategy == "mega_r":
         plan = prompt_reuse_ring_plan(ranks, replay)
-    elif strategy == "dcp":
+    elif strategy in ("dcp", "dcp_split"):
         plan = place_blocks(
             tree.prompt_length,
             replay,
@@ -415,6 +418,7 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
             block_tokens=blocks,
             token_work=profile.token_seconds,
             pair_work=profile.pair_seconds,
+            split=strategy == "dcp_split",
         )
     else:
         # As many lanes as the branches allow: every rank its own lane when there are enough.
@@ -450,7 +454,7 @@ def _mean(rows: list[dict], key: str) -> float:
 def describe(plan: ReplayPlan | BlockPlan) -> str:
     """Short label of a plan."""
     if isinstance(plan, BlockPlan):
-        return f"blocks(d={plan.degree})"
+        return f"{'split_' if plan.split else ''}blocks(d={plan.degree})"
     label = f"{plan.primitive.value}(d={plan.degree},b={plan.rounds},s={plan.lanes})"
     if plan.trajectories_per_pass:
         label += f"/{plan.trajectories_per_pass} per pass"

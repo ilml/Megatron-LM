@@ -26,6 +26,7 @@ def place_blocks(
     token_work: float = 1.0,
     pair_work: float = 1.0e-4,
     imbalance: float = 0.05,
+    split: bool = False,
 ) -> BlockPlan:
     """Place the token blocks of a tree on up to ``degree`` ranks.
 
@@ -37,6 +38,8 @@ def place_blocks(
         token_work: Work of a token outside attention.
         pair_work: Work of a token per key-value token it reads.
         imbalance: Fraction by which the work of a rank may exceed the mean.
+        split: Whether to place the response blocks only, for replay after a prompt prefill.
+            A rank then pays for the prompt key-values with its first response block.
 
     Returns:
         A plan over the ranks that received tokens.
@@ -57,7 +60,11 @@ def place_blocks(
     ]
     # Heavy branches first: they are the hardest to fit under the cap.
     branch_blocks.sort(key=lambda blocks: -sum(work(block) for block in blocks))
-    order = prompt_blocks + [block for blocks in branch_blocks for block in blocks]
+    order = [block for blocks in branch_blocks for block in blocks]
+    if not split:
+        order = prompt_blocks + order
+    if not order:
+        raise ValueError("The tree has no token to place.")
     cap = (1 + imbalance) * sum(work(block) for block in order) / degree
 
     loads = [0.0] * degree
@@ -99,4 +106,4 @@ def place_blocks(
                 segments.append(block)
         if segments:
             ownership.append(tuple(segments))
-    return BlockPlan(tuple(ownership))
+    return BlockPlan(tuple(ownership), split)

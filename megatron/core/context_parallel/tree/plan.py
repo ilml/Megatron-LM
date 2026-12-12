@@ -99,15 +99,31 @@ class ReplayPlan:
 
 @dataclass(frozen=True)
 class BlockPlan:
-    """Single-pass plan with free placement of token blocks, as in dynamic context parallelism.
+    """Plan with free placement of token blocks, as in dynamic context parallelism.
 
-    The prompt is held once, as a sequence of its own, and every response branch follows it in
-    the same pass. Any rank may own any segment; attention moves each segment's key-values
-    straight to the ranks that read it (``ExchangeKV``).
+    Any rank may own any segment; attention moves each segment's key-values straight to the
+    ranks that read it (``ExchangeKV``). A single-pass plan holds the prompt once, as a
+    sequence of its own, and every response branch follows it in the same pass. A split plan
+    places the response blocks only: the prompt is prefilled on a zigzag ring over the ranks
+    of the plan, as a prompt-reuse ring does, and the blocks are then replayed in one pass
+    against the cached prompt key-values.
     """
 
     ownership: tuple[tuple[Segment, ...], ...]
     """Segments of each executing rank, in packing order. No rank is empty."""
+
+    split: bool = False
+    """Whether the prompt is prefilled in a pass of its own instead of being placed."""
+
+    def __post_init__(self) -> None:
+        if not self.ownership or any(not segments for segments in self.ownership):
+            raise ValueError("A block plan needs at least one rank and no empty rank.")
+        if self.split and any(
+            segment.sequence == PROMPT_SEQUENCE
+            for segments in self.ownership
+            for segment in segments
+        ):
+            raise ValueError("A split block plan places response blocks only.")
 
     @property
     def degree(self) -> int:
@@ -193,7 +209,13 @@ def replay_layouts(
     return layouts
 
 
-def block_layout(plan: BlockPlan, group_size: int) -> PassLayout:
-    """Ownership of the single pass of a block plan."""
+def block_layouts(prompt_length: int, plan: BlockPlan, group_size: int) -> list[PassLayout]:
+    """Ownership of the passes of a block plan: its single pass, or a prefill and a replay."""
+    ring = tuple(range(plan.degree))
     ownership = plan.ownership + ((),) * (group_size - plan.degree)
-    return PassLayout(ownership, (tuple(range(plan.degree)),))
+    if not plan.split:
+        return [PassLayout(ownership, (ring,))]
+    packing = _Packing(group_size)
+    packing.add(ring, shard_sequence(PROMPT_SEQUENCE, 0, prompt_length, plan.degree, True))
+    prefill = PassLayout(packing.freeze(), (ring,))
+    return [prefill, PassLayout(ownership, (ring,), prefill.tokens)]

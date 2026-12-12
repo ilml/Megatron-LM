@@ -126,6 +126,7 @@ prompt-response corpora:
 | `mega_n_batched` | The same with all trajectories of the tree in one pass |
 | `mega_r` | Prefill once, then one zigzag ring over all ranks for the responses |
 | `dcp` | Block-level placement, key-values fetched from the ranks that own them, one pass |
+| `dcp_split` | Prefill once on a zigzag ring, then the response blocks under block-level placement in one replay pass; every rank fetches the cached prompt and the earlier blocks of its branches from their owners (`place_blocks(..., split=True)`) |
 | `tree_cp` | The planner's choice |
 | `tree_cp_n`, `tree_cp_ring`, `tree_cp_moveq` | The planner at full degree restricted to as many lanes as there are branches (one per rank at most), to one ring, or to MoveQ |
 

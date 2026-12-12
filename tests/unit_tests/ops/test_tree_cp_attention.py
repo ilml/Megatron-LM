@@ -181,8 +181,29 @@ def _scattered_blocks(world):
     return PassLayout(_ownership(world, placed), (lane,)), ExchangeKV, False
 
 
+def _block_replay(world):
+    """Branch blocks placed freely after a prompt cached on the ring; both are exchanged."""
+    lane = tuple(range(world))
+    placed = []
+    for branch in range(3):
+        placed.append(((branch + 1) % world, Segment(branch, 11, 4)))
+        placed.append(((branch + 2) % world, Segment(branch, 15, 3 + branch)))
+        placed.append(((branch + 1) % world, Segment(branch, 18 + branch, 2)))
+    prompt = _shard(lane, PROMPT_SEQUENCE, 0, 11)
+    layout = PassLayout(_ownership(world, placed), (lane,), _ownership(world, prompt))
+    return layout, ExchangeKV, False
+
+
 @pytest.mark.parametrize(
-    "build", [_flat_ring, _prefill_lanes, _lane_ring_replay, _move_q_replay, _scattered_blocks]
+    "build",
+    [
+        _flat_ring,
+        _prefill_lanes,
+        _lane_ring_replay,
+        _move_q_replay,
+        _scattered_blocks,
+        _block_replay,
+    ],
 )
 def test_primitive_matches_dense_attention(build):
     """Outputs and gradients of every rank equal those of one dense attention over the pass."""

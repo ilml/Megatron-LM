@@ -14,7 +14,7 @@ from megatron.core.context_parallel.tree.plan import (
     BlockPlan,
     ReplayPlan,
     ReplayPrimitive,
-    block_layout,
+    block_layouts,
     fused_layouts,
     prefill_layout,
     replay_layouts,
@@ -233,8 +233,15 @@ class TreeReplayEngine:
 
     def _passes(self, tree: ReplayTree, plan: ReplayPlan | BlockPlan) -> list[_Pass]:
         if isinstance(plan, BlockPlan):
-            layout = block_layout(plan, self.group_size)
-            return [_Pass("fused", layout, self._operation(layout, ExchangeKV))]
+            layouts = block_layouts(tree.prompt_length, plan, self.group_size)
+            if not plan.split:
+                return [_Pass("fused", layouts[0], self._operation(layouts[0], ExchangeKV))]
+            cache = PromptKeyValueCache()
+            prefill, replay = layouts
+            return [
+                _Pass("prefill", prefill, self._operation(prefill, MoveKVRing), record_cache=cache),
+                _Pass("replay", replay, self._operation(replay, ExchangeKV), read_cache=cache),
+            ]
         if plan.primitive is ReplayPrimitive.RING:
             return [
                 _Pass("fused", layout, self._operation(layout, MoveKVRing))

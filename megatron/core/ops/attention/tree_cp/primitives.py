@@ -32,6 +32,7 @@ from megatron.core.ops.attention.tree_cp.communication import (
 from megatron.core.ops.attention.tree_cp.layout import (
     KernelCall,
     PassLayout,
+    Segment,
     plan_kernel_calls,
     read_segments,
     segment_rows,
@@ -510,8 +511,9 @@ class ExchangeKV:
 
     One exchange per layer moves each segment straight from its owner to the ranks that read
     it, whatever the placement of segments is. The backward pass repeats the exchange and
-    then returns the gradients of the received rows to their owners. The pass holds the
-    prompt as a sequence of its own; a cached prompt is not supported.
+    then returns the gradients of the received rows to their owners. The prompt is either a
+    sequence of the pass or, in a replay pass, cached: every rank then also receives the
+    cached prompt rows of all other ranks.
 
     Args:
         layout: Token ownership of the pass.
@@ -529,13 +531,13 @@ class ExchangeKV:
         link: PointToPoint,
         device: torch.device | None = None,
     ) -> None:
-        if layout.prompt is not None:
-            raise ValueError("ExchangeKV does not read a cached prompt.")
         own = layout.tokens[rank]
+        prompt = layout.prompt_count(rank)
         self.kernels = kernels
         self.link = link
+        self.tokens = layout.token_count(rank)
         self.home_calls = plan_kernel_calls(
-            own, own, 0, same_rank=True, same_lane=True, device=device
+            own, own, prompt, same_rank=True, same_lane=True, device=device
         )
         # Per peer this rank reads from: the peer, the rows received and their kernel calls.
         self.sources: list[tuple[int, int, tuple[KernelCall, ...]]] = []
@@ -545,16 +547,35 @@ class ExchangeKV:
             if peer == rank:
                 continue
             theirs = layout.tokens[peer]
+            their_prompt = layout.prompt_count(peer)
             wanted = tuple(theirs[index] for index in read_segments(own, theirs))
-            if wanted:
+            if wanted or their_prompt:
                 calls = plan_kernel_calls(
-                    own, wanted, 0, same_rank=False, same_lane=True, device=device
+                    own, wanted, their_prompt, same_rank=False, same_lane=True, device=device
                 )
-                self.sources.append((peer, sum(segment.length for segment in wanted), calls))
+                rows = sum(segment.length for segment in wanted) + their_prompt
+                self.sources.append((peer, rows, calls))
             read = read_segments(theirs, own)
-            if read:
-                rows = sum(own[index].length for index in read)
-                self.readers.append((peer, segment_rows(own, read, device), rows))
+            if read or prompt:
+                rows = sum(own[index].length for index in read) + prompt
+                self.readers.append((peer, self._lent_rows(own, read, prompt, device), rows))
+
+    def _lent_rows(
+        self,
+        own: tuple[Segment, ...],
+        read: tuple[int, ...],
+        prompt: int,
+        device: torch.device | None,
+    ) -> slice | Tensor:
+        """Rows of this rank's bundle a peer reads: the chosen segments, then the cached prompt."""
+        if not prompt:
+            return segment_rows(own, read, device)
+        if not read:
+            return slice(self.tokens, self.tokens + prompt)
+        rows = segment_rows(own, read, device)
+        if isinstance(rows, slice):
+            rows = torch.arange(rows.start, rows.stop, device=device)
+        return torch.cat([rows, torch.arange(self.tokens, self.tokens + prompt, device=device)])
 
     def _exchange(self, bundle: Tensor) -> tuple[PendingExchange | None, list[Tensor]]:
         """Start sending the rows other ranks read and receiving the rows this rank reads."""
@@ -569,9 +590,12 @@ class ExchangeKV:
         """See :class:`TreeAttentionOperation`."""
         start = self.kernels.now()
         output, log_sum_exp = _empty_state(query)
+        bundle = _bundle(key, value, prompt_key, prompt_value)
         # The rows travel while this rank attends to its own.
-        pending, received = self._exchange(torch.stack([key, value]))
-        self.kernels.accumulate(self.home_calls, query, key, value, output, log_sum_exp, fresh=True)
+        pending, received = self._exchange(bundle)
+        self.kernels.accumulate(
+            self.home_calls, query, bundle[0], bundle[1], output, log_sum_exp, fresh=True
+        )
         self.link.end(pending)
         for (_, _, calls), remote in zip(self.sources, received):
             self.kernels.accumulate(calls, query, remote[0], remote[1], output, log_sum_exp)
@@ -584,7 +608,7 @@ class ExchangeKV:
     ):
         """See :class:`TreeAttentionOperation`."""
         start = self.kernels.now()
-        bundle = torch.stack([key, value])
+        bundle = _bundle(key, value, prompt_key, prompt_value)
         pending, received = self._exchange(bundle)
         grad_query = torch.zeros_like(query)
         grad_bundle = torch.zeros_like(bundle)
@@ -592,8 +616,8 @@ class ExchangeKV:
             self.home_calls,
             grad_output,
             query,
-            key,
-            value,
+            bundle[0],
+            bundle[1],
             output,
             log_sum_exp,
             grad_query,
@@ -623,5 +647,6 @@ class ExchangeKV:
         self.link.exchange(returned, buffers)
         for (_, rows, _), (_, buffer) in zip(self.readers, buffers):
             grad_bundle[:, rows] += buffer
+        grads = _split_bundle_grad(grad_bundle, self.tokens, prompt_key is not None)
         self.kernels.timers.backward_seconds += self.kernels.now() - start
-        return grad_query, grad_bundle[0], grad_bundle[1], None, None
+        return (grad_query, *grads)

@@ -117,20 +117,30 @@ def test_planner_adds_rounds_to_fit_memory():
     )
 
 
-def test_place_blocks_covers_the_tree_with_balanced_ranks():
-    """Every token is owned once and no rank exceeds the work cap by more than one block."""
-    prompt_length, replay_lengths, block = 5000, [3000, 700, 1900, 2500], 256
-    plan = place_blocks(prompt_length, replay_lengths, degree=4, block_tokens=block, pair_work=0.0)
-    owned = sorted(
+def _covered(plan, prompt_length):
+    """End of the tokens a block plan owns per sequence; fails on a gap or an overlap."""
+    covered = {}
+    for sequence, start, stop in sorted(
         (segment.sequence, segment.start, segment.stop)
         for segments in plan.ownership
         for segment in segments
-    )
-    covered = {}
-    for sequence, start, stop in owned:
+    ):
         assert covered.get(sequence, 0 if sequence == PROMPT_SEQUENCE else prompt_length) == start
         covered[sequence] = stop
-    assert covered.pop(PROMPT_SEQUENCE) == prompt_length
+    return covered
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_place_blocks_covers_the_tree_with_balanced_ranks(split):
+    """Every token is owned once and no rank exceeds the work cap by more than one block."""
+    prompt_length, replay_lengths, block = 5000, [3000, 700, 1900, 2500], 256
+    plan = place_blocks(
+        prompt_length, replay_lengths, degree=4, block_tokens=block, pair_work=0.0, split=split
+    )
+    assert plan.split == split
+    covered = _covered(plan, prompt_length)
+    # A split plan leaves the prompt to the prefill pass.
+    assert covered.pop(PROMPT_SEQUENCE, None) == (None if split else prompt_length)
     assert covered == {
         branch: prompt_length + length for branch, length in enumerate(replay_lengths)
     }
@@ -247,6 +257,7 @@ def _plans(world, tree):
             zigzag=False,
         ),
         "blocks": place_blocks(tree.prompt_length, replay, world, block_tokens=4),
+        "split_blocks": place_blocks(tree.prompt_length, replay, world, block_tokens=4, split=True),
         "planned": ReplayPlanner(
             AttentionShape(layers=2, query_heads=4, kv_heads=2, head_dim=8, value_bytes=8),
             ClusterProfile(),
@@ -272,6 +283,7 @@ def _summed(values, group):
         "lane_rings",
         "move_q",
         "blocks",
+        "split_blocks",
         "planned",
     ],
 )
@@ -304,7 +316,8 @@ def test_engine_reproduces_flattened_training(name):
 
 @pytest.mark.parametrize("overlap_passes", [False, True])
 @pytest.mark.parametrize(
-    "name", ["flattened_ring_micro_batches", "prompt_reuse_ring", "lane_rings", "move_q"]
+    "name",
+    ["flattened_ring_micro_batches", "prompt_reuse_ring", "lane_rings", "move_q", "split_blocks"],
 )
 def test_engine_reproduces_flattened_training_across_pipeline_stages(name, overlap_passes):
     """Two pipeline stages that exchange activations give the gradients of the whole model."""

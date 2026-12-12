@@ -185,7 +185,8 @@ def _block_replay(world):
     """Branch blocks placed freely after a prompt cached on the ring; both are exchanged."""
     lane = tuple(range(world))
     placed = []
-    for branch in range(3):
+    # Enough branches for every rank to own a block, whatever the world size.
+    for branch in range(max(3, world - 1)):
         placed.append(((branch + 1) % world, Segment(branch, 11, 4)))
         placed.append(((branch + 2) % world, Segment(branch, 15, 3 + branch)))
         placed.append(((branch + 1) % world, Segment(branch, 18 + branch, 2)))

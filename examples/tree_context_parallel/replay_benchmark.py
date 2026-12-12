@@ -165,8 +165,11 @@ class Trainer:
         self.learning_rate = arguments.lr
         self.optimizer = self._optimizer()
         self.forward_step = None
+        # Stages whose work on consecutive passes of a tree overlaps in time.
+        self.overlapped_stages = 1
         if arguments.schedule == "megatron":
-            # Every pass of a tree is alive until the tree is backpropagated.
+            # Every pass of a tree is alive until the tree is backpropagated, and a stage runs
+            # all passes of a tree before the next stage starts on it.
             self.overlap_passes = True
             self.forward_step = TreeReplayForwardStep(self.group)
             self.forward_backward = get_forward_backward_func()
@@ -180,6 +183,8 @@ class Trainer:
                     next=None if stage == stages - 1 else stage + 1,
                 )
             self.overlap_passes = arguments.overlap_passes
+            if self.overlap_passes:
+                self.overlapped_stages = stages
             self.engine = TreeReplayEngine(
                 model, self.group, neighbors, overlap_passes=self.overlap_passes
             )
@@ -446,6 +451,7 @@ def calibrate_scales(trainer: Trainer, profile: ClusterProfile, samples: int) ->
                 degrees=(ranks,),
                 primitives=(primitive,),
                 overlap_passes=trainer.overlap_passes,
+                pipeline_stages=trainer.overlapped_stages,
             )
             planned = planner.plan(prompt_length, response_lengths)
             tree = random_tree(prompt_length, response_lengths, trainer.vocabulary, seed)
@@ -500,7 +506,12 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
             "tree_cp_moveq": {"degrees": (ranks,), "primitives": (ReplayPrimitive.MOVE_Q,)},
         }[strategy]
         planned = ReplayPlanner(
-            trainer.shape, profile, ranks, overlap_passes=trainer.overlap_passes, **options
+            trainer.shape,
+            profile,
+            ranks,
+            overlap_passes=trainer.overlap_passes,
+            pipeline_stages=trainer.overlapped_stages,
+            **options,
         ).plan(tree.prompt_length, tree.response_lengths)
         plan, estimate = planned.plan, planned.estimate.seconds
     return plan, time.perf_counter() - start, estimate

@@ -132,6 +132,37 @@ def _covered(plan, prompt_length):
     return covered
 
 
+def test_planner_adds_rounds_to_overlap_pipeline_stages():
+    """Overlapped passes advance through pipeline stages together, so rounds shorten a tree."""
+    profile = ClusterProfile(
+        kv_byte_seconds=1.0e-12, query_byte_seconds=1.0e-12, reduction_byte_seconds=1.0e-12
+    )
+    lengths = [20001] * 8
+    replay = [length - 1 for length in lengths]
+    one_stage = ReplayPlanner(QWEN_7B, profile, group_size=8, overlap_passes=True)
+    four_stages = ReplayPlanner(
+        QWEN_7B, profile, group_size=8, overlap_passes=True, pipeline_stages=4
+    )
+    single, staged = one_stage.plan(64, lengths), four_stages.plan(64, lengths)
+    assert single.plan.rounds == 1 < staged.plan.rounds
+    assert staged.estimate.seconds < four_stages.estimate(single.plan, 64, replay).seconds
+    # The rounds of equal branches take the same time: a flow shop of four identical stages
+    # adds three times the longest pass to the sum of the passes.
+    summed = one_stage.estimate(staged.plan, 64, replay)
+    longest = max(summed.prefill_seconds, summed.replay_seconds / staged.plan.rounds)
+    assert staged.estimate.seconds == pytest.approx((summed.seconds + 3 * longest) / 4)
+    assert staged.estimate.prefill_seconds + staged.estimate.replay_seconds == pytest.approx(
+        staged.estimate.seconds
+    )
+    # One pass is paid once per stage whatever the stages do.
+    fused = flattened_ring_plan(8)
+    assert four_stages.estimate(fused, 64, replay).seconds == pytest.approx(
+        one_stage.estimate(fused, 64, replay).seconds
+    )
+    with pytest.raises(ValueError, match="overlapped passes"):
+        ReplayPlanner(QWEN_7B, profile, group_size=8, pipeline_stages=4)
+
+
 @pytest.mark.parametrize("split", [False, True])
 def test_place_blocks_covers_the_tree_with_balanced_ranks(split):
     """Every token is owned once and no rank exceeds the work cap by more than one block."""

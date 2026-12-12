@@ -62,7 +62,10 @@ all stages before the next pass starts, which frees its activations early but le
 stages idle. `TreeReplayEngine(..., overlap_passes=True)` runs the forwards of all passes of a
 tree first and the backwards in reverse order, so that consecutive stages work on consecutive
 passes at the same time; the activations of all passes are then alive together, and
-`ReplayPlanner(..., overlap_passes=True)` accounts for that memory.
+`ReplayPlanner(..., overlap_passes=True)` accounts for that memory. With
+`pipeline_stages=<stages>` the planner also accounts for the overlap in time: only the longest
+pass of a tree is paid once per stage, so the planner splits the replay of a long tree into
+rounds that follow each other through the stages.
 
 ## Usage
 

@@ -276,6 +276,10 @@ class ReplayPlanner:
         zigzag: Whether plans shard sequences over a lane in zigzag order.
         overlap_passes: Whether the engine keeps all passes of a tree alive at once (see
             :class:`TreeReplayEngine`): rounds then add up in memory instead of sharing it.
+        pipeline_stages: Number of pipeline stages whose work on consecutive passes overlaps
+            in time, which they do under ``overlap_passes``. With more than one stage the
+            longest pass of a tree is the only one paid once per stage, so that replay rounds
+            shorten a tree. The costs of the profile stay those of a pass through all stages.
     """
 
     def __init__(
@@ -286,11 +290,14 @@ class ReplayPlanner:
         degrees: Sequence[int] | None = None,
         primitives: Sequence[ReplayPrimitive] = tuple(ReplayPrimitive),
         lanes: Sequence[int] | None = None,
-        max_rounds: int = 4,
+        max_rounds: int = 8,
         max_exact_units: int = 10,
         zigzag: bool = True,
         overlap_passes: bool = False,
+        pipeline_stages: int = 1,
     ) -> None:
+        if pipeline_stages > 1 and not overlap_passes:
+            raise ValueError("Pipeline stages overlap in time only with overlapped passes.")
         if degrees is None:
             degrees = sorted({2**power for power in range(group_size.bit_length())} | {group_size})
         self.shape = shape
@@ -302,6 +309,7 @@ class ReplayPlanner:
         self.max_exact_units = max_exact_units
         self.zigzag = zigzag
         self.overlap_passes = overlap_passes
+        self.pipeline_stages = pipeline_stages
 
     def plan(self, prompt_length: int, response_lengths: Sequence[int]) -> PlannedReplay:
         """Return the fastest feasible plan of a tree.
@@ -425,6 +433,16 @@ class ReplayPlanner:
             + profile.call_seconds * 2 * calls * self.shape.layers
         )
 
+    def _tree_seconds(self, passes: Sequence[float]) -> float:
+        """Time of a tree whose passes take ``passes`` seconds through the whole model.
+
+        Overlapped passes advance through the pipeline stages like jobs through a flow shop
+        of identical machines: a stage works on a pass while the next stage works on the
+        pass before it, which leaves ``(stages - 1)`` times the longest pass as idle time.
+        """
+        stages = self.pipeline_stages
+        return (sum(passes) + (stages - 1) * max(passes)) / stages
+
     def _sequence_calls(self, lengths: Sequence[int], lane_size: int) -> int:
         """Kernel calls one rank makes for the sequences of a lane against one bundle.
 
@@ -478,7 +496,7 @@ class ReplayPlanner:
             (prefill_ranks + 1) * self._sequence_calls([prompt_length], prefill_ranks),
         ) + self._ring_seconds(prompt_length, prefill_ranks)
 
-        replay = 0.0
+        rounds = []  # seconds of each replay round
         round_tokens = 0.0  # tokens of a rank in the largest round
         alive_tokens = 0.0  # replay tokens whose activations a rank holds at once
         for round_lanes in plan.placement:
@@ -505,7 +523,7 @@ class ReplayPlanner:
                         total, degree
                     )
                 slowest = max(slowest, seconds)
-            replay += slowest
+            rounds.append(slowest)
             round_tokens = max(round_tokens, held)
             alive_tokens = alive_tokens + held if self.overlap_passes else round_tokens
 
@@ -518,8 +536,9 @@ class ReplayPlanner:
         peak = (prompt_tokens + alive_tokens) * profile.token_bytes + cache + buffers
         if peak > profile.memory_bytes:
             return None
-        scale = profile.scale(plan.primitive)
-        return PlanEstimate(scale * (prefill + replay), scale * prefill, scale * replay, peak)
+        seconds = profile.scale(plan.primitive) * self._tree_seconds([prefill, *rounds])
+        prefill_share = prefill / (prefill + sum(rounds))
+        return PlanEstimate(seconds, seconds * prefill_share, seconds * (1 - prefill_share), peak)
 
 
 def flattened_ring_plan(

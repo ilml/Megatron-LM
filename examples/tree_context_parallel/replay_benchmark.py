@@ -388,9 +388,10 @@ def calibrate_scales(trainer: Trainer, profile: ClusterProfile, samples: int) ->
 
 
 def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: ReplayTree, blocks):
-    """The plan of a strategy for a tree and the time spent solving for it."""
+    """The plan of a strategy for a tree, the solve time and the planner's estimate, if any."""
     ranks = trainer.group_size
     replay = tree.replay_lengths
+    estimate = None
     start = time.perf_counter()
     if strategy == "mega_n":
         plan = flattened_ring_plan(ranks, trajectories_per_pass=1)
@@ -422,12 +423,11 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
             },
             "tree_cp_moveq": {"degrees": (ranks,), "primitives": (ReplayPrimitive.MOVE_Q,)},
         }[strategy]
-        plan = (
-            ReplayPlanner(trainer.shape, profile, ranks, **options)
-            .plan(tree.prompt_length, tree.response_lengths)
-            .plan
+        planned = ReplayPlanner(trainer.shape, profile, ranks, **options).plan(
+            tree.prompt_length, tree.response_lengths
         )
-    return plan, time.perf_counter() - start
+        plan, estimate = planned.plan, planned.estimate.seconds
+    return plan, time.perf_counter() - start, estimate
 
 
 def _mean(rows: list[dict], key: str) -> float:
@@ -523,7 +523,7 @@ def main() -> None:
                 for index in range(total):
                     timed = index >= arguments.warmup + arguments.steps
                     trainer.set_timed(timed)
-                    tree, (plan, solve_seconds) = (
+                    tree, (plan, solve_seconds, estimate) = (
                         trees[index % len(trees)],
                         plans[index % len(trees)],
                     )
@@ -534,6 +534,7 @@ def main() -> None:
                         warmup=index < arguments.warmup,
                         plan=describe(plan),
                         solve_seconds=solve_seconds,
+                        estimated_replay_seconds=estimate,
                         prompt_length=tree.prompt_length,
                         response_length=tree.response_lengths[0],
                     )

@@ -72,8 +72,20 @@ class BlockKernels:
         value: Tensor,
         output: Tensor,
         log_sum_exp: Tensor,
+        fresh: bool = False,
     ) -> None:
-        """Evaluate ``calls`` and merge their partial states into ``output``/``log_sum_exp``."""
+        """Evaluate ``calls`` and merge their partial states into ``output``/``log_sum_exp``.
+
+        Args:
+            calls: Calls planned together by ``plan_kernel_calls``.
+            query: Packed queries.
+            key: Packed keys of the bundle the calls read.
+            value: Packed values of that bundle.
+            output: Accumulated output of the queries, updated in place.
+            log_sum_exp: Accumulated log-sum-exp of the queries, updated in place.
+            fresh: Whether the accumulated state is still empty, so that the first call on
+                a row can store its result without merging.
+        """
         self.timers.kernel_calls += len(calls)
         for call in calls:
             partial, partial_lse = self.forward(
@@ -83,11 +95,13 @@ class BlockKernels:
                 call.causal,
                 self.softmax_scale,
             )
+            partial_lse = partial_lse.transpose(1, 2)
+            if fresh and call.first:
+                call.query.assign(output, partial.to(output.dtype))
+                call.query.assign(log_sum_exp, partial_lse.to(log_sum_exp.dtype))
+                continue
             merged, merged_lse = merge_partial_states(
-                call.query.take(output),
-                call.query.take(log_sum_exp),
-                partial,
-                partial_lse.transpose(1, 2),
+                call.query.take(output), call.query.take(log_sum_exp), partial, partial_lse
             )
             call.query.assign(output, merged)
             call.query.assign(log_sum_exp, merged_lse)
@@ -237,7 +251,9 @@ class MoveKVRing:
         output, log_sum_exp = _empty_state(query)
         bundle = _bundle(key, value, prompt_key, prompt_value)
         for step, calls in enumerate(self.calls):
-            self.kernels.accumulate(calls, query, bundle[0], bundle[1], output, log_sum_exp)
+            self.kernels.accumulate(
+                calls, query, bundle[0], bundle[1], output, log_sum_exp, fresh=step == 0
+            )
             if step + 1 < len(self.calls):
                 incoming = bundle.new_empty((2, self.bundle_rows[step + 1], *bundle.shape[2:]))
                 self.link.exchange([(self.next_rank, bundle)], [(self.previous_rank, incoming)])
@@ -362,7 +378,9 @@ class MoveQ:
         start = self.kernels.now()
         output, log_sum_exp = _empty_state(query)
         bundle = _bundle(key, value, prompt_key, prompt_value)
-        self.kernels.accumulate(self.home_calls, query, bundle[0], bundle[1], output, log_sum_exp)
+        self.kernels.accumulate(
+            self.home_calls, query, bundle[0], bundle[1], output, log_sum_exp, fresh=True
+        )
         visiting = query
         partial_states = []
         for owner, tokens, calls in zip(self.visitors, self.visitor_tokens, self.visitor_calls):
@@ -371,7 +389,9 @@ class MoveQ:
             visiting = incoming
             if calls:
                 partial, partial_lse = _empty_state(visiting)
-                self.kernels.accumulate(calls, visiting, bundle[0], bundle[1], partial, partial_lse)
+                self.kernels.accumulate(
+                    calls, visiting, bundle[0], bundle[1], partial, partial_lse, fresh=True
+                )
                 partial_states.append((owner, pack_tensors([partial_lse, partial.to(query.dtype)])))
         specs = [(tuple(log_sum_exp.shape), log_sum_exp.dtype), (tuple(query.shape), query.dtype)]
         buffers = [
@@ -504,7 +524,7 @@ class ExchangeKV:
         start = self.kernels.now()
         output, log_sum_exp = _empty_state(query)
         received = self._exchange(torch.stack([key, value]))
-        self.kernels.accumulate(self.home_calls, query, key, value, output, log_sum_exp)
+        self.kernels.accumulate(self.home_calls, query, key, value, output, log_sum_exp, fresh=True)
         for (_, _, calls), remote in zip(self.sources, received):
             self.kernels.accumulate(calls, query, remote[0], remote[1], output, log_sum_exp)
         output = output.to(query.dtype)

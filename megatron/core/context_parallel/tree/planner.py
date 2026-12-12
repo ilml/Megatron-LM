@@ -421,12 +421,13 @@ class ReplayPlanner:
             + profile.call_seconds * 2 * calls * self.shape.layers
         )
 
-    def _sequence_calls(self, lengths: Sequence[int]) -> int:
+    def _sequence_calls(self, lengths: Sequence[int], lane_size: int) -> int:
         """Kernel calls one rank makes for the sequences of a lane against one bundle.
 
-        Sequences of equal length are batched into one call per segment of the bundle.
+        Sequences of equal length are batched into one call per segment of the bundle. Zigzag
+        sharding gives a rank two segments of a sequence, unless the lane is a single rank.
         """
-        return (2 if self.zigzag else 1) * len(set(lengths))
+        return (2 if self.zigzag and lane_size > 1 else 1) * len(set(lengths))
 
     def estimate(
         self, plan: ReplayPlan, prompt_length: int, replay_lengths: Sequence[int]
@@ -452,7 +453,7 @@ class ReplayPlanner:
                 return None
             tokens = sum(lengths) / degree
             pairs = sum(length * length for length in lengths) / 2 / degree
-            calls = (degree + 1) * self._sequence_calls(lengths)
+            calls = (degree + 1) * self._sequence_calls(lengths, degree)
             seconds = self._pass_seconds(tokens, pairs, calls) + self._ring_seconds(
                 sum(lengths), degree
             )
@@ -470,7 +471,7 @@ class ReplayPlanner:
         prefill = self._pass_seconds(
             prompt_tokens,
             prompt_length * prompt_length / 2 / prefill_ranks,
-            (prefill_ranks + 1) * self._sequence_calls([prompt_length]),
+            (prefill_ranks + 1) * self._sequence_calls([prompt_length], prefill_ranks),
         ) + self._ring_seconds(prompt_length, prefill_ranks)
 
         replay = 0.0
@@ -487,13 +488,13 @@ class ReplayPlanner:
                 round_tokens = max(round_tokens, tokens)
                 if plan.primitive is ReplayPrimitive.TREE_MOVE_KV:
                     pairs += sum(lengths) * prompt_length / lane_size
-                    calls = lane_size + (lane_size + 1) * self._sequence_calls(lengths)
+                    calls = lane_size + (lane_size + 1) * self._sequence_calls(lengths, lane_size)
                     seconds = self._pass_seconds(tokens, pairs, calls) + self._ring_seconds(
                         sum(lengths) + prompt_length, lane_size
                     )
                 else:
                     pairs += total * prompt_length / degree
-                    calls = degree + (lane_size + 1) * self._sequence_calls(lengths)
+                    calls = degree + (lane_size + 1) * self._sequence_calls(lengths, lane_size)
                     seconds = self._pass_seconds(tokens, pairs, calls) + self._query_ring_seconds(
                         total, degree
                     )

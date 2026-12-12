@@ -115,12 +115,26 @@ class BlockPlan:
         return len(self.ownership)
 
 
-def _empty_ownership(group_size: int) -> list[list[Segment]]:
-    return [[] for _ in range(group_size)]
+class _Packing:
+    """Segments of every rank: the first chunk of each sequence, then the second chunks.
 
+    Zigzag sharding gives a rank two chunks of every sequence. Packed this way, equal chunks
+    of sibling sequences are neighbours, so a batched kernel call reads consecutive rows.
+    """
 
-def _freeze(ownership: list[list[Segment]]) -> tuple[tuple[Segment, ...], ...]:
-    return tuple(tuple(segments) for segments in ownership)
+    def __init__(self, group_size: int) -> None:
+        self.first: list[list[Segment]] = [[] for _ in range(group_size)]
+        self.second: list[list[Segment]] = [[] for _ in range(group_size)]
+
+    def add(self, ranks: tuple[int, ...], shards: list[tuple[Segment, ...]]) -> None:
+        """Give each rank of a lane its shard of one sequence."""
+        for rank, segments in zip(ranks, shards):
+            self.first[rank].extend(segments[:1])
+            self.second[rank].extend(segments[1:])
+
+    def freeze(self) -> tuple[tuple[Segment, ...], ...]:
+        """Segments of each rank in packing order."""
+        return tuple(tuple(first + second) for first, second in zip(self.first, self.second))
 
 
 def _check_lengths(lengths: tuple[int, ...], plan: ReplayPlan, branches: int) -> None:
@@ -139,25 +153,22 @@ def fused_layouts(
     branches = len(replay_lengths)
     per_pass = plan.trajectories_per_pass or branches
     layouts = []
+    ring = tuple(range(plan.degree))
     for first in range(0, branches, per_pass):
-        ownership = _empty_ownership(group_size)
+        packing = _Packing(group_size)
         for branch in range(first, min(first + per_pass, branches)):
             length = prompt_length + replay_lengths[branch]
-            shards = shard_sequence(branch, 0, length, plan.degree, plan.zigzag)
-            for rank, segments in enumerate(shards):
-                ownership[rank].extend(segments)
-        layouts.append(PassLayout(_freeze(ownership), (tuple(range(plan.degree)),)))
+            packing.add(ring, shard_sequence(branch, 0, length, plan.degree, plan.zigzag))
+        layouts.append(PassLayout(packing.freeze(), (ring,)))
     return layouts
 
 
 def prefill_layout(prompt_length: int, plan: ReplayPlan, group_size: int) -> PassLayout:
     """Ownership of the prefill pass: one prompt copy per prefill lane."""
-    ownership = _empty_ownership(group_size)
+    packing = _Packing(group_size)
     for lane in plan.prefill_lanes:
-        shards = shard_sequence(PROMPT_SEQUENCE, 0, prompt_length, len(lane), plan.zigzag)
-        for rank, segments in zip(lane, shards):
-            ownership[rank].extend(segments)
-    return PassLayout(_freeze(ownership), plan.prefill_lanes)
+        packing.add(lane, shard_sequence(PROMPT_SEQUENCE, 0, prompt_length, len(lane), plan.zigzag))
+    return PassLayout(packing.freeze(), plan.prefill_lanes)
 
 
 def replay_layouts(
@@ -169,15 +180,16 @@ def replay_layouts(
     lanes = tuple(plan.lane_ranks(lane) for lane in range(plan.lanes))
     layouts = []
     for round_lanes in plan.placement:
-        ownership = _empty_ownership(group_size)
+        packing = _Packing(group_size)
         for lane, branches in zip(lanes, round_lanes):
             for branch in branches:
-                shards = shard_sequence(
-                    branch, prompt_length, replay_lengths[branch], len(lane), plan.zigzag
+                packing.add(
+                    lane,
+                    shard_sequence(
+                        branch, prompt_length, replay_lengths[branch], len(lane), plan.zigzag
+                    ),
                 )
-                for rank, segments in zip(lane, shards):
-                    ownership[rank].extend(segments)
-        layouts.append(PassLayout(_freeze(ownership), lanes, prompt))
+        layouts.append(PassLayout(packing.freeze(), lanes, prompt))
     return layouts
 
 

@@ -46,7 +46,8 @@ def shard_sequence(
 
     Contiguous sharding gives rank ``r`` the ``r``-th of ``ranks`` chunks. Zigzag sharding cuts
     ``2 * ranks`` chunks and gives rank ``r`` chunks ``r`` and ``2 * ranks - 1 - r``, which
-    balances causal attention work across the lane. Empty chunks are dropped.
+    balances causal attention work across the lane. Empty chunks are dropped. A lane of one
+    rank keeps the sequence whole.
 
     Args:
         sequence: Sequence id of the tokens.
@@ -58,6 +59,7 @@ def shard_sequence(
     Returns:
         The segments of each rank, in the order the rank packs them.
     """
+    zigzag = zigzag and ranks > 1
     chunks = 2 * ranks if zigzag else ranks
     sizes = split_evenly(length, chunks)
     starts = [start + offset for offset in accumulate(sizes, initial=0)]
@@ -241,6 +243,9 @@ class KernelCall:
     causal: bool
     """Whether each query block reads its own key-values under the causal mask."""
 
+    first: bool = False
+    """Whether no earlier call of the same plan touches the query rows of this one."""
+
 
 def plan_kernel_calls(
     query_segments: tuple[Segment, ...],
@@ -271,18 +276,28 @@ def plan_kernel_calls(
         device: Device of the row-index tensors.
 
     Returns:
-        The calls, the cached-prompt call first.
+        The calls, the cached-prompt call first. ``first`` marks the calls whose query rows no
+        earlier call of the result touches.
     """
     query_offsets = list(accumulate((segment.length for segment in query_segments), initial=0))
     kv_offsets = list(accumulate((segment.length for segment in kv_segments), initial=0))
     query_tokens, kv_tokens = query_offsets[-1], kv_offsets[-1]
     calls: list[KernelCall] = []
+    touched: set[int] = set()
+
+    def untouched(segments) -> bool:
+        """Whether no earlier call covers these query segments; marks them as covered."""
+        fresh = touched.isdisjoint(segments)
+        touched.update(segments)
+        return fresh
+
     if kv_prompt_tokens > 0 and query_tokens > 0:
         calls.append(
             KernelCall(
                 RowBlocks(None, 0, 1, query_tokens),
                 RowBlocks(None, kv_tokens, 1, kv_prompt_tokens),
                 False,
+                untouched(range(len(query_segments))),
             )
         )
     if not same_lane:
@@ -314,16 +329,23 @@ def plan_kernel_calls(
         batch[1].append(query_rows)
         batch[2].append(kv_rows)
     for shape_batches in batches.values():
-        for _, query_blocks, kv_blocks in shape_batches:
+        for readers, query_blocks, kv_blocks in shape_batches:
             calls.append(
-                KernelCall(_row_blocks(query_blocks, device), _row_blocks(kv_blocks, device), False)
+                KernelCall(
+                    _row_blocks(query_blocks, device),
+                    _row_blocks(kv_blocks, device),
+                    False,
+                    untouched(readers),
+                )
             )
 
     if same_rank:
-        causal: dict[int, list[_Runs]] = {}
-        for query_offset, query in zip(query_offsets, query_segments):
-            causal.setdefault(query.length, []).append([(query_offset, query.length)])
-        for query_blocks in causal.values():
+        causal: dict[int, tuple[list[int], list[_Runs]]] = {}
+        for index, (query_offset, query) in enumerate(zip(query_offsets, query_segments)):
+            members, query_blocks = causal.setdefault(query.length, ([], []))
+            members.append(index)
+            query_blocks.append([(query_offset, query.length)])
+        for members, query_blocks in causal.values():
             blocks = _row_blocks(query_blocks, device)
-            calls.append(KernelCall(blocks, blocks, True))
+            calls.append(KernelCall(blocks, blocks, True, untouched(members)))
     return tuple(calls)

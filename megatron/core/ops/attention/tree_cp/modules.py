@@ -47,9 +47,9 @@ class PromptKeyValueCache:
         self.key_leaves[layer_number] = key.detach().requires_grad_(key.requires_grad)
         self.value_leaves[layer_number] = value.detach().requires_grad_(value.requires_grad)
 
-    def leaves(self, layer_number: int) -> tuple[Tensor, Tensor]:
-        """The leaves a layer reads during replay."""
-        return self.key_leaves[layer_number], self.value_leaves[layer_number]
+    def leaves(self, layer_number: int) -> tuple[Tensor | None, Tensor | None]:
+        """The leaves a layer reads during replay; ``None`` on a rank that prefilled nothing."""
+        return self.key_leaves.get(layer_number), self.value_leaves.get(layer_number)
 
     def gradient_seeds(self) -> tuple[list[Tensor], list[Tensor]]:
         """Recorded tensors and the gradients replay accumulated on their leaves."""

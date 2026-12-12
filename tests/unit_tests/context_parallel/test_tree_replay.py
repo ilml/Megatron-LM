@@ -12,7 +12,7 @@ import torch
 from megatron.core import parallel_state
 from megatron.core.context_parallel.tree.block_placement import place_blocks
 from megatron.core.context_parallel.tree.engine import PipelineNeighbors, TreeReplayEngine
-from megatron.core.context_parallel.tree.plan import ReplayPlan, ReplayPrimitive
+from megatron.core.context_parallel.tree.plan import ReplayPlan, ReplayPrimitive, prefill_layout
 from megatron.core.context_parallel.tree.planner import (
     AttentionShape,
     ClusterProfile,
@@ -195,12 +195,17 @@ def _build_model(layers=2):
     return model.cuda().double()
 
 
-def _tree(world, variant=0):
-    """A tree with ``2 * world`` replayed branches of different lengths and a one-token branch."""
+def _tree(world, variant=0, short_prompt=False):
+    """A tree with ``2 * world`` replayed branches of different lengths and a one-token branch.
+
+    A short prompt has one token fewer than the group has ranks, so that a prefill ring over
+    the whole group leaves its last rank without a prompt token.
+    """
     generator = torch.Generator().manual_seed(5 + variant)
     lengths = [1] + [5 + (3 * branch + variant) % 7 for branch in range(2 * world)]
+    prompt_length = max(world - 1, 1) if short_prompt else 23 + 2 * variant
     return ReplayTree(
-        prompt=torch.randint(VOCAB, (23 + 2 * variant,), generator=generator),
+        prompt=torch.randint(VOCAB, (prompt_length,), generator=generator),
         responses=tuple(torch.randint(VOCAB, (length,), generator=generator) for length in lengths),
         weights=tuple(0.25 * (branch % 5) - 0.5 for branch in range(len(lengths))),
     )
@@ -320,36 +325,40 @@ def test_engine_reproduces_flattened_training(name):
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("primitive", [ReplayPrimitive.TREE_MOVE_KV, ReplayPrimitive.MOVE_Q])
-def test_engine_replays_a_prompt_shorter_than_the_group(primitive):
-    """The planner keeps every prefill lane within the prompt, and the plan trains exactly."""
+@pytest.mark.parametrize(
+    "name", ["prompt_reuse_ring", "lane_rings", "move_q", "split_blocks", "planned"]
+)
+def test_engine_replays_a_prompt_shorter_than_the_group(name):
+    """A prompt with fewer tokens than a prefill lane has ranks is prefilled by the first
+    ranks of the lane; the ranks without a prompt token join for the replay, and the plan
+    trains exactly."""
     Utils.initialize_model_parallel(1, 1)
     try:
         world = torch.distributed.get_world_size()
-        generator = torch.Generator().manual_seed(3)
-        tree = ReplayTree(
-            prompt=torch.randint(VOCAB, (max(world - 1, 1),), generator=generator),
-            responses=tuple(
-                torch.randint(VOCAB, (6 + branch,), generator=generator)
-                for branch in range(2 * world)
-            ),
-            weights=tuple(0.5 + 0.25 * branch for branch in range(2 * world)),
-        )
-        shape = AttentionShape(layers=2, query_heads=4, kv_heads=2, head_dim=8, value_bytes=8)
-        planner = ReplayPlanner(shape, ClusterProfile(), world, primitives=(primitive,))
-        plan = planner.plan(tree.prompt_length, tree.response_lengths).plan
-        assert max(len(lane) for lane in plan.prefill_lanes) <= tree.prompt_length
+        tree = _tree(world, short_prompt=True)
+        plan = _plans(world, tree)[name]
+        if isinstance(plan, ReplayPlan):
+            prefill = prefill_layout(tree.prompt_length, plan, world)
+            assert all(len(lane) <= tree.prompt_length for lane in prefill.lanes)
+            assert all(
+                prefill.token_count(rank) == 0 for rank in range(world) if rank not in prefill.ranks
+            )
+        if name == "prompt_reuse_ring":
+            assert len(prefill.ranks) == tree.prompt_length
         _assert_engine_matches_flattened(parallel_state.get_data_parallel_group(), tree, plan)
     finally:
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("short_prompt", [False, True])
 @pytest.mark.parametrize("overlap_passes", [False, True])
 @pytest.mark.parametrize(
     "name",
     ["flattened_ring_micro_batches", "prompt_reuse_ring", "lane_rings", "move_q", "split_blocks"],
 )
-def test_engine_reproduces_flattened_training_across_pipeline_stages(name, overlap_passes):
+def test_engine_reproduces_flattened_training_across_pipeline_stages(
+    name, overlap_passes, short_prompt
+):
     """Two pipeline stages that exchange activations give the gradients of the whole model."""
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() % 2 != 0:
         pytest.skip("needs an even number of ranks")
@@ -359,7 +368,7 @@ def test_engine_reproduces_flattened_training_across_pipeline_stages(name, overl
         if world % 2 != 0:
             pytest.skip("needs an even number of ranks")
         degree = world // 2
-        tree = _tree(degree)
+        tree = _tree(degree, short_prompt=short_prompt)
         whole = _seed_parameters(_build_model())
         expected = dict(
             zip(
@@ -392,8 +401,9 @@ def test_engine_reproduces_flattened_training_across_pipeline_stages(name, overl
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("short_prompt", [False, True])
 @pytest.mark.parametrize("stages", [1, 2])
-def test_megatron_schedules_replay_trees_as_micro_batches(stages):
+def test_megatron_schedules_replay_trees_as_micro_batches(stages, short_prompt):
     """A tree per micro-batch under Megatron's forward-backward functions, without pipelining
     and in the 1F1B order, gives the mean over the trees of the per-token loss gradients."""
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() % stages != 0:
@@ -404,7 +414,7 @@ def test_megatron_schedules_replay_trees_as_micro_batches(stages):
         if world % stages != 0:
             pytest.skip("the ranks do not divide into the stages")
         degree = world // stages
-        trees = [_tree(degree, variant) for variant in range(3)]
+        trees = [_tree(degree, variant, short_prompt) for variant in range(3)]
         whole = _seed_parameters(_build_model())
         losses = [_flattened_loss(whole, tree) for tree in trees]
         mean_loss = sum(loss / tree.target_count for loss, tree in zip(losses, trees)) / len(trees)

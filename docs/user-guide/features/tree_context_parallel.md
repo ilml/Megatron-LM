@@ -193,6 +193,7 @@ prompt-response corpora:
 - Causal self-attention without attention dropout, `tensor_model_parallel_size=1`.
 - The `flash` kernel backend needs FlashAttention 2 (`flash_attn.flash_attn_interface`); the
   `torch` backend is an eager reference.
-- Plans keep every executing rank non-empty in every pass; the planner lowers the degree for
-  trees that are too short and gives a prefill lane no more ranks than the prompt has tokens
-  (a prompt of five tokens is prefilled on at most five ranks per lane).
+- Plans keep every executing rank non-empty in every fused and replay pass; the planner
+  lowers the degree for trees that are too short. A prompt with fewer tokens than a prefill
+  lane has ranks is prefilled by the first ranks of the lane, one token each; the other ranks
+  of the lane join for the replay.

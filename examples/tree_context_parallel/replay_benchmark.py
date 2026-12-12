@@ -461,8 +461,6 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
     """The plan of a strategy for a tree, the solve time and the planner's estimate, if any."""
     ranks = trainer.group_size
     replay = tree.replay_lengths
-    # A prefill ring holds a prompt token on every rank: it is no longer than the prompt.
-    prefill_ranks = min(ranks, tree.prompt_length)
     estimate = None
     start = time.perf_counter()
     if strategy == "mega_n":
@@ -470,12 +468,12 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
     elif strategy == "mega_n_batched":
         plan = flattened_ring_plan(ranks)
     elif strategy == "mega_r":
-        plan = prompt_reuse_ring_plan(prefill_ranks, replay)
+        plan = prompt_reuse_ring_plan(ranks, replay)
     elif strategy in ("dcp", "dcp_split"):
         plan = place_blocks(
             tree.prompt_length,
             replay,
-            prefill_ranks if strategy == "dcp_split" else ranks,
+            ranks,
             block_tokens=blocks,
             token_work=profile.token_seconds,
             pair_work=profile.pair_seconds,
@@ -490,16 +488,16 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
         options = {
             "tree_cp": {},
             "tree_cp_n": {
-                "degrees": (most_lanes * min(ranks // most_lanes, tree.prompt_length),),
+                "degrees": (ranks,),
                 "primitives": (ReplayPrimitive.TREE_MOVE_KV,),
                 "lanes": (most_lanes,),
             },
             "tree_cp_ring": {
-                "degrees": (prefill_ranks,),
+                "degrees": (ranks,),
                 "primitives": (ReplayPrimitive.TREE_MOVE_KV,),
                 "lanes": (1,),
             },
-            "tree_cp_moveq": {"degrees": (prefill_ranks,), "primitives": (ReplayPrimitive.MOVE_Q,)},
+            "tree_cp_moveq": {"degrees": (ranks,), "primitives": (ReplayPrimitive.MOVE_Q,)},
         }[strategy]
         planned = ReplayPlanner(
             trainer.shape, profile, ranks, overlap_passes=trainer.overlap_passes, **options

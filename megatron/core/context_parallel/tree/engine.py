@@ -303,32 +303,45 @@ class TreeReplayEngine:
     def _passes(
         self, tree: ReplayTree, plan: ReplayPlan | BlockPlan, attached: bool = False
     ) -> list[_Pass]:
-        """The passes of a tree; ``attached`` makes replay differentiate into the prefill."""
+        """The passes of a tree this rank takes part in.
+
+        A rank skips the prefill of a prompt that has fewer tokens than its prefill lane has
+        ranks, when the prompt ends before the rank; it then replays without cached prompt
+        key-values of its own. ``attached`` makes replay differentiate into the prefill.
+        """
+        passes: list[_Pass] = []
+
+        def add(kind: PassKind, layout: PassLayout, build: type, **caches) -> None:
+            if self.rank in layout.ranks:
+                passes.append(_Pass(kind, layout, self._operation(layout, build), **caches))
+
         if isinstance(plan, BlockPlan):
             layouts = block_layouts(tree.prompt_length, plan, self.group_size)
             if not plan.split:
-                return [_Pass("fused", layouts[0], self._operation(layouts[0], ExchangeKV))]
+                add("fused", layouts[0], ExchangeKV)
+                return passes
             cache = PromptKeyValueCache(attached)
-            prefill, replay = layouts
-            return [
-                _Pass("prefill", prefill, self._operation(prefill, MoveKVRing), record_cache=cache),
-                _Pass("replay", replay, self._operation(replay, ExchangeKV), read_cache=cache),
-            ]
+            add("prefill", layouts[0], MoveKVRing, record_cache=cache)
+            add("replay", layouts[1], ExchangeKV, read_cache=cache)
+            return passes
         if plan.primitive is ReplayPrimitive.RING:
-            return [
-                _Pass("fused", layout, self._operation(layout, MoveKVRing))
-                for layout in fused_layouts(
-                    tree.prompt_length, tree.replay_lengths, plan, self.group_size
-                )
-            ]
+            for layout in fused_layouts(
+                tree.prompt_length, tree.replay_lengths, plan, self.group_size
+            ):
+                add("fused", layout, MoveKVRing)
+            return passes
         cache = PromptKeyValueCache(attached)
-        layout = prefill_layout(tree.prompt_length, plan, self.group_size)
-        passes = [_Pass("prefill", layout, self._operation(layout, MoveKVRing), record_cache=cache)]
+        add(
+            "prefill",
+            prefill_layout(tree.prompt_length, plan, self.group_size),
+            MoveKVRing,
+            record_cache=cache,
+        )
         build = MoveQ if plan.primitive is ReplayPrimitive.MOVE_Q else MoveKVRing
         for layout in replay_layouts(
             tree.prompt_length, tree.replay_lengths, plan, self.group_size
         ):
-            passes.append(_Pass("replay", layout, self._operation(layout, build), read_cache=cache))
+            add("replay", layout, build, read_cache=cache)
         return passes
 
     def _inputs(

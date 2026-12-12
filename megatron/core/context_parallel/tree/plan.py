@@ -90,7 +90,8 @@ class ReplayPlan:
         """Rank groups that each hold one copy of the prompt.
 
         TreeMoveKV keeps a copy per replay lane so that a lane's ring is self-contained;
-        MoveQ keeps one copy sharded over all ranks.
+        MoveQ keeps one copy sharded over all ranks. A prompt with fewer tokens than a group
+        has ranks lives on the first ranks of the group (:func:`prefill_layout`).
         """
         if self.primitive is ReplayPrimitive.TREE_MOVE_KV:
             return tuple(self.lane_ranks(lane) for lane in range(self.lanes))
@@ -105,8 +106,9 @@ class BlockPlan:
     ranks that read it (``ExchangeKV``). A single-pass plan holds the prompt once, as a
     sequence of its own, and every response branch follows it in the same pass. A split plan
     places the response blocks only: the prompt is prefilled on a zigzag ring over the ranks
-    of the plan, as a prompt-reuse ring does, and the blocks are then replayed in one pass
-    against the cached prompt key-values.
+    of the plan, as a prompt-reuse ring does (over its first ranks, when the prompt has fewer
+    tokens than the plan has ranks), and the blocks are then replayed in one pass against the
+    cached prompt key-values.
     """
 
     ownership: tuple[tuple[Segment, ...], ...]
@@ -180,11 +182,17 @@ def fused_layouts(
 
 
 def prefill_layout(prompt_length: int, plan: ReplayPlan, group_size: int) -> PassLayout:
-    """Ownership of the prefill pass: one prompt copy per prefill lane."""
+    """Ownership of the prefill pass: one prompt copy per prefill lane.
+
+    Every rank of a pass holds a token, so a prompt with fewer tokens than a lane has ranks
+    is prefilled by the first ranks of the lane, one token each. The other ranks of the lane
+    take no part in the prefill and hold no cached prompt key-values during replay.
+    """
     packing = _Packing(group_size)
-    for lane in plan.prefill_lanes:
+    lanes = tuple(lane[:prompt_length] for lane in plan.prefill_lanes)
+    for lane in lanes:
         packing.add(lane, shard_sequence(PROMPT_SEQUENCE, 0, prompt_length, len(lane), plan.zigzag))
-    return PassLayout(packing.freeze(), plan.prefill_lanes)
+    return PassLayout(packing.freeze(), lanes)
 
 
 def replay_layouts(
@@ -216,6 +224,10 @@ def block_layouts(prompt_length: int, plan: BlockPlan, group_size: int) -> list[
     if not plan.split:
         return [PassLayout(ownership, (ring,))]
     packing = _Packing(group_size)
-    packing.add(ring, shard_sequence(PROMPT_SEQUENCE, 0, prompt_length, plan.degree, True))
-    prefill = PassLayout(packing.freeze(), (ring,))
+    # As in ``prefill_layout``: a short prompt is prefilled by the first ranks of the ring.
+    prefill_ring = ring[:prompt_length]
+    packing.add(
+        prefill_ring, shard_sequence(PROMPT_SEQUENCE, 0, prompt_length, len(prefill_ring), True)
+    )
+    prefill = PassLayout(packing.freeze(), (prefill_ring,))
     return [prefill, PassLayout(ownership, (ring,), prefill.tokens)]

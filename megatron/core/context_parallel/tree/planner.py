@@ -336,11 +336,6 @@ class ReplayPlanner:
                         for round_lanes in grids[key]
                     )
                 plan = ReplayPlan(degree, primitive, rounds, lanes, placement, self.zigzag)
-                # Every rank of a pass holds a token: a prefill lane cannot be longer than
-                # the prompt, nor a fused ring longer than the longest trajectory.
-                longest = prompt_length + max(replay_lengths) if rounds == 0 else prompt_length
-                if max(len(lane) for lane in plan.prefill_lanes) > longest:
-                    continue
                 estimate = self.estimate(plan, prompt_length, replay_lengths)
                 if estimate is None:
                     continue
@@ -443,8 +438,8 @@ class ReplayPlanner:
     ) -> PlanEstimate | None:
         """Predicted cost of a plan, or ``None`` when the plan is infeasible.
 
-        A plan is infeasible when a rank would hold no token in some pass or when the
-        predicted peak memory exceeds the limit of the profile.
+        A plan is infeasible when a rank would hold no token in a fused or replay pass or
+        when the predicted peak memory exceeds the limit of the profile.
 
         Args:
             plan: The plan.
@@ -473,9 +468,8 @@ class ReplayPlanner:
             return PlanEstimate(seconds, 0.0, seconds, peak)
 
         lane_size = plan.lane_size
-        prefill_ranks = len(plan.prefill_lanes[0])
-        if prompt_length < prefill_ranks:
-            return None
+        # A prompt shorter than a prefill lane is prefilled by the first ranks of the lane.
+        prefill_ranks = min(len(plan.prefill_lanes[0]), prompt_length)
         prompt_tokens = prompt_length / prefill_ranks
         prefill = self._pass_seconds(
             prompt_tokens,

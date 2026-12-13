@@ -13,8 +13,14 @@ import torch
 from megatron.core import parallel_state
 from megatron.core.context_parallel.tree.block_placement import place_blocks
 from megatron.core.context_parallel.tree.engine import PipelineNeighbors, TreeReplayEngine
-from megatron.core.context_parallel.tree.plan import ReplayPlan, ReplayPrimitive, prefill_layout
+from megatron.core.context_parallel.tree.plan import (
+    BlockPlan,
+    ReplayPlan,
+    ReplayPrimitive,
+    prefill_layout,
+)
 from megatron.core.context_parallel.tree.planner import (
+    BLOCK_PLAN_SCALE,
     AttentionShape,
     ClusterProfile,
     ReplayPlanner,
@@ -22,13 +28,14 @@ from megatron.core.context_parallel.tree.planner import (
     flattened_ring_plan,
     grid_cost,
     prompt_reuse_ring_plan,
+    with_scales,
 )
 from megatron.core.context_parallel.tree.schedule import TreeReplayForwardStep
 from megatron.core.context_parallel.tree.specs import with_tree_attention
 from megatron.core.context_parallel.tree.tree import ReplayTree
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.ops.attention.tree_cp.layout import PROMPT_SEQUENCE
+from megatron.core.ops.attention.tree_cp.layout import PROMPT_SEQUENCE, Segment
 from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
 from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -118,6 +125,71 @@ def test_planner_adds_rounds_to_fit_memory():
         overlapped.estimate(rounds, 600, [length - 1 for length in lengths]).peak_bytes
         > tight.estimate.peak_bytes
     )
+
+
+def test_planner_may_take_a_single_pass_block_plan():
+    """With ``block_plans`` the search also scores block plans with direct key-value exchange.
+    It takes one where exchanges are slow, never predicts a slower tree than the primitives
+    alone, and keeps their plan when the calibration rules block plans out."""
+    prompt_length, lengths = 120000, [400] * 8
+    slow_exchange = ClusterProfile(exchange_seconds=1.0e-3)
+    primitives = ReplayPlanner(QWEN_7B, slow_exchange, group_size=8).plan(prompt_length, lengths)
+    planner = ReplayPlanner(QWEN_7B, slow_exchange, group_size=8, block_plans=True)
+    blocks = planner.plan(prompt_length, lengths)
+    assert isinstance(blocks.plan, BlockPlan) and not blocks.plan.split
+    assert blocks.plan.degree == 8
+    assert blocks.estimate.seconds < primitives.estimate.seconds
+    assert blocks.candidates > primitives.candidates
+    covered = _covered(blocks.plan, prompt_length)
+    assert covered.pop(PROMPT_SEQUENCE) == prompt_length
+    assert covered == {branch: prompt_length + length - 1 for branch, length in enumerate(lengths)}
+
+    penalized = with_scales(slow_exchange, {BLOCK_PLAN_SCALE: 100.0, ReplayPrimitive.MOVE_Q: 1.0})
+    assert penalized.scales == {"blocks": 100.0, "move_q": 1.0}
+    kept = ReplayPlanner(QWEN_7B, penalized, group_size=8, block_plans=True).plan(
+        prompt_length, lengths
+    )
+    assert kept.plan == primitives.plan
+    assert kept.estimate == primitives.estimate
+
+    tight = replace(slow_exchange, memory_bytes=0.5 * blocks.estimate.peak_bytes)
+    assert (
+        ReplayPlanner(QWEN_7B, tight, group_size=8, block_plans=True).estimate_blocks(blocks.plan)
+        is None
+    )
+
+
+def test_block_plan_estimate_counts_compute_and_three_exchanges_per_layer():
+    """The slowest rank of a block plan: its pass, plus one exchange per layer forward and two
+    backward that each carry the rows the rank reads from other ranks."""
+    profile = ClusterProfile(kv_byte_seconds=1.0e-9)
+    planner = ReplayPlanner(QWEN_7B, profile, group_size=2, block_plans=True)
+    plan = BlockPlan(
+        ((Segment(PROMPT_SEQUENCE, 0, 100),), (Segment(0, 100, 50), Segment(1, 100, 30))), False
+    )
+    layers = QWEN_7B.layers
+
+    def seconds(tokens, pairs, calls, received):
+        return (
+            profile.pass_seconds
+            + profile.token_seconds * tokens
+            + profile.pair_seconds * pairs
+            + profile.call_seconds * 2 * calls * layers
+            + layers * 3 * profile.exchange_seconds
+            + layers * 3 * received * QWEN_7B.kv_token_bytes * profile.kv_byte_seconds
+        )
+
+    # The prompt rank reads nothing from the other rank; the response rank reads the prompt.
+    prompt_rank = seconds(100, 100 * 50, 1, 0)
+    response_rank = seconds(80, 50 * 125 + 30 * 115, 3, 100)
+    assert response_rank > prompt_rank
+    estimate = planner.estimate_blocks(plan)
+    assert estimate.seconds == pytest.approx(response_rank)
+    assert estimate.prefill_seconds == 0.0
+    assert estimate.peak_bytes == 4 * 180 * QWEN_7B.kv_token_bytes
+    split = BlockPlan(((Segment(0, 100, 50),), (Segment(1, 100, 30),)), True)
+    with pytest.raises(ValueError, match="single-pass"):
+        planner.estimate_blocks(split)
 
 
 def _covered(plan, prompt_length):
@@ -293,11 +365,25 @@ def _plans(world, tree):
             zigzag=False,
         ),
         "blocks": place_blocks(tree.prompt_length, replay, world, block_tokens=4),
+        "blocks_on_half_the_group": place_blocks(
+            tree.prompt_length, replay, max(world // 2, 1), block_tokens=4
+        ),
         "split_blocks": place_blocks(tree.prompt_length, replay, world, block_tokens=4, split=True),
         "planned": ReplayPlanner(
             AttentionShape(layers=2, query_heads=4, kv_heads=2, head_dim=8, value_bytes=8),
             ClusterProfile(),
             world,
+        )
+        .plan(tree.prompt_length, tree.response_lengths)
+        .plan,
+        # Calibration factors that leave the block plan as the fastest candidate.
+        "planned_blocks": ReplayPlanner(
+            AttentionShape(layers=2, query_heads=4, kv_heads=2, head_dim=8, value_bytes=8),
+            with_scales(ClusterProfile(), {primitive: 1.0e3 for primitive in ReplayPrimitive}),
+            world,
+            degrees=(world,),
+            block_plans=True,
+            block_tokens=4,
         )
         .plan(tree.prompt_length, tree.response_lengths)
         .plan,
@@ -344,8 +430,10 @@ def _summed(values, group):
         "lane_rings",
         "move_q",
         "blocks",
+        "blocks_on_half_the_group",
         "split_blocks",
         "planned",
+        "planned_blocks",
     ],
 )
 def test_engine_reproduces_flattened_training(name):
@@ -355,7 +443,9 @@ def test_engine_reproduces_flattened_training(name):
         world = torch.distributed.get_world_size()
         group = parallel_state.get_data_parallel_group()
         tree = _tree(world)
-        _assert_engine_matches_flattened(group, tree, _plans(world, tree)[name])
+        plan = _plans(world, tree)[name]
+        assert isinstance(plan, BlockPlan) == ("blocks" in name)
+        _assert_engine_matches_flattened(group, tree, plan)
     finally:
         Utils.destroy_model_parallel()
 

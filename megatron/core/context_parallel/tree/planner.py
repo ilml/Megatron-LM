@@ -7,6 +7,12 @@ places the response branches on the replay grid of every split candidate, estima
 of each candidate from a calibrated profile and returns the fastest one that fits in memory.
 It follows the planner of AugTree (arXiv:2609.33133): the search is exhaustive over degree,
 primitive and grid, and the placement of a candidate is a balanced makespan assignment.
+
+With ``block_plans`` the search also scores, for every degree, a single-pass block plan
+(:func:`~megatron.core.context_parallel.tree.block_placement.place_blocks`): the prompt is
+held once, and every rank fetches the key-values it reads straight from their owners in one
+exchange per layer. That is not one of AugTree's primitives. It pays where the latency of an
+exchange, not the bytes it moves, bounds a ring.
 """
 
 from __future__ import annotations
@@ -17,7 +23,12 @@ from typing import Sequence
 
 import numpy as np
 
-from megatron.core.context_parallel.tree.plan import ReplayPlan, ReplayPrimitive
+from megatron.core.context_parallel.tree.block_placement import place_blocks
+from megatron.core.context_parallel.tree.plan import BlockPlan, ReplayPlan, ReplayPrimitive
+from megatron.core.ops.attention.tree_cp.layout import read_segments
+
+BLOCK_PLAN_SCALE = "blocks"
+"""Key of the calibration factor of single-pass block plans in ``ClusterProfile.scales``."""
 
 Placement = tuple[tuple[tuple[int, ...], ...], ...]
 """Units of each lane of each round: ``placement[round][lane]``."""
@@ -97,11 +108,12 @@ class ClusterProfile:
     """Device memory a rank may use for one tree."""
 
     scales: dict[str, float] = field(default_factory=dict)
-    """Calibration factor of each primitive, keyed by ``ReplayPrimitive.value``; default one."""
+    """Calibration factor of each primitive, keyed by ``ReplayPrimitive.value``, and of
+    single-pass block plans, keyed by ``BLOCK_PLAN_SCALE``; default one."""
 
-    def scale(self, primitive: ReplayPrimitive) -> float:
+    def scale(self, primitive: ReplayPrimitive | str) -> float:
         """Calibration factor applied to the estimate of a plan with ``primitive``."""
-        return self.scales.get(primitive.value, 1.0)
+        return self.scales.get(getattr(primitive, "value", primitive), 1.0)
 
 
 @dataclass(frozen=True)
@@ -125,8 +137,8 @@ class PlanEstimate:
 class PlannedReplay:
     """The plan selected for a tree and what the search saw."""
 
-    plan: ReplayPlan
-    """The selected plan."""
+    plan: ReplayPlan | BlockPlan
+    """The selected plan; a block plan only from a planner with ``block_plans``."""
 
     estimate: PlanEstimate
     """Its predicted cost."""
@@ -278,6 +290,9 @@ class ReplayPlanner:
             :class:`TreeReplayEngine`): rounds then add up in memory instead of sharing it.
         fuse_passes: Whether the engine runs the prefill and a single replay round as one
             pass: such a plan then pays the fixed cost of a pass once.
+        block_plans: Whether the search also scores a single-pass block plan with direct
+            key-value exchange for every degree.
+        block_tokens: Largest block of those plans, in tokens.
     """
 
     def __init__(
@@ -293,6 +308,8 @@ class ReplayPlanner:
         zigzag: bool = True,
         overlap_passes: bool = False,
         fuse_passes: bool = False,
+        block_plans: bool = False,
+        block_tokens: int = 512,
     ) -> None:
         if degrees is None:
             degrees = sorted({2**power for power in range(group_size.bit_length())} | {group_size})
@@ -306,6 +323,8 @@ class ReplayPlanner:
         self.zigzag = zigzag
         self.overlap_passes = overlap_passes
         self.fuse_passes = fuse_passes
+        self.block_plans = block_plans
+        self.block_tokens = block_tokens
 
     def plan(self, prompt_length: int, response_lengths: Sequence[int]) -> PlannedReplay:
         """Return the fastest feasible plan of a tree.
@@ -323,7 +342,7 @@ class ReplayPlanner:
         replay_lengths = [length - 1 for length in response_lengths]
         units = [branch for branch, length in enumerate(replay_lengths) if length > 0]
         grids: dict[tuple, Placement] = {}
-        best: tuple[ReplayPlan, PlanEstimate] | None = None
+        best: tuple[ReplayPlan | BlockPlan, PlanEstimate] | None = None
         candidates = 0
         for degree in self.degrees:
             for primitive, rounds, lanes in self._grids(degree, len(units)):
@@ -346,9 +365,73 @@ class ReplayPlanner:
                 candidates += 1
                 if best is None or estimate.seconds < best[1].seconds:
                     best = (plan, estimate)
+        if self.block_plans:
+            seen = set()
+            for degree in self.degrees:
+                blocks = place_blocks(
+                    prompt_length,
+                    replay_lengths,
+                    degree,
+                    block_tokens=self.block_tokens,
+                    token_work=self.profile.token_seconds,
+                    pair_work=self.profile.pair_seconds,
+                )
+                if blocks.ownership in seen:
+                    continue
+                seen.add(blocks.ownership)
+                estimate = self.estimate_blocks(blocks)
+                if estimate is None:
+                    continue
+                candidates += 1
+                if best is None or estimate.seconds < best[1].seconds:
+                    best = (blocks, estimate)
         if best is None:
             raise ValueError("No feasible plan: the tree fits no candidate in memory or in tokens.")
         return PlannedReplay(best[0], best[1], candidates)
+
+    def estimate_blocks(self, plan: BlockPlan) -> PlanEstimate | None:
+        """Predicted cost of a single-pass block plan, or ``None`` when it does not fit in memory.
+
+        Every rank attends to its own rows while the rows it reads from other ranks travel:
+        one exchange per layer forward, and two backward, which repeat the exchange and
+        return the gradients of the received rows.
+
+        Args:
+            plan: A block plan that holds the prompt (``split`` is false).
+
+        Returns:
+            The estimate of the slowest rank, or ``None``.
+        """
+        if plan.split:
+            raise ValueError("Only single-pass block plans are estimated.")
+        shape, profile = self.shape, self.profile
+        seconds = peak = 0.0
+        for rank, own in enumerate(plan.ownership):
+            tokens = sum(segment.length for segment in own)
+            # A token at position p of its trajectory reads the p tokens before it and itself.
+            pairs = sum(segment.length * (segment.start + segment.length / 2) for segment in own)
+            received = 0
+            calls = len(own)
+            for peer, theirs in enumerate(plan.ownership):
+                if peer == rank:
+                    continue
+                read = read_segments(own, theirs)
+                received += sum(theirs[index].length for index in read)
+                calls += len(read)
+            exchange = 0.0
+            if plan.degree > 1:
+                exchange = shape.layers * (
+                    3 * profile.exchange_seconds
+                    + 3 * received * shape.kv_token_bytes * profile.kv_byte_seconds
+                )
+            seconds = max(seconds, self._pass_seconds(tokens, pairs, calls) + exchange)
+            peak = max(
+                peak, tokens * profile.token_bytes + 4 * (tokens + received) * shape.kv_token_bytes
+            )
+        if peak > profile.memory_bytes:
+            return None
+        seconds *= profile.scale(BLOCK_PLAN_SCALE)
+        return PlanEstimate(seconds, 0.0, seconds, peak)
 
     def _grids(self, degree: int, units: int) -> list[tuple[ReplayPrimitive, int, int]]:
         """Candidate ``(primitive, rounds, lanes)`` of a degree."""
@@ -551,8 +634,10 @@ def prompt_reuse_ring_plan(
     return ReplayPlan(degree, ReplayPrimitive.TREE_MOVE_KV, 1, 1, ((branches,),), zigzag)
 
 
-def with_scales(profile: ClusterProfile, scales: dict[ReplayPrimitive, float]) -> ClusterProfile:
+def with_scales(
+    profile: ClusterProfile, scales: dict[ReplayPrimitive | str, float]
+) -> ClusterProfile:
     """Copy of a profile with calibration factors measured on held-out runs."""
     merged = dict(profile.scales)
-    merged.update({primitive.value: scale for primitive, scale in scales.items()})
+    merged.update({getattr(key, "value", key): scale for key, scale in scales.items()})
     return replace(profile, scales=merged)

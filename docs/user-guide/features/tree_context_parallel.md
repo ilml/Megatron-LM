@@ -74,6 +74,15 @@ frees its activations before the next one runs. `ReplayPlanner(..., fuse_passes=
 one pass for such a plan, and `TreeReplayForwardStep(..., fuse_passes=True)` does the same
 under Megatron's forward-backward functions.
 
+`ReplayPlanner(..., block_plans=True)` extends the search beyond the primitives of the paper:
+for every degree it also scores a single-pass block plan (`place_blocks`), in which the prompt
+is held once and every rank fetches the key-values it reads from the ranks that own them, one
+exchange per layer forward and two backward. A ring pays `2 (d - 1) + 1` exchanges per layer
+for degree `d`; where the latency of an exchange rather than the bytes it carries bounds the
+ring, the block plan is the faster way to run a tree, and the planner then returns a
+`BlockPlan`, which the engine runs like any other plan. Its estimate has a calibration factor
+of its own (`BLOCK_PLAN_SCALE` in `ClusterProfile.scales`).
+
 ## Usage
 
 Swap the core attention of the layer spec and drive the model with the engine:
@@ -182,7 +191,8 @@ prompt-response corpora:
 | `mega_r` | Prefill once, then one zigzag ring over all ranks for the responses |
 | `dcp` | Block-level placement, key-values fetched from the ranks that own them, one pass |
 | `dcp_split` | Prefill once on a zigzag ring, then the response blocks under block-level placement in one replay pass; every rank fetches the cached prompt and the earlier blocks of its branches from their owners (`place_blocks(..., split=True)`) |
-| `tree_cp` | The planner's choice |
+| `tree_cp` | The planner's choice among the primitives of the paper |
+| `tree_cp_blocks` | The planner's choice when it may also take a single-pass block plan (`ReplayPlanner(..., block_plans=True)`) |
 | `tree_cp_n`, `tree_cp_ring`, `tree_cp_moveq` | The planner at full degree restricted to as many lanes as there are branches (one per rank at most), to one ring, or to MoveQ |
 
 ## Tests

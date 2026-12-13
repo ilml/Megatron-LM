@@ -20,6 +20,9 @@ Strategies:
   tree_cp_n      TreeMoveKV with as many lanes as there are branches, one per rank at most
   tree_cp_ring   TreeMoveKV with one lane
   tree_cp_moveq  MoveQ
+  tree_cp_blocks planner-selected plan when the search may also take a single-pass block plan
+                 with direct key-value exchange (the placement of ``dcp``), which is not one
+                 of AugTree's primitives
 
 ``--schedule engine`` lets the replay engine run the passes of a tree one after the other
 and exchange activations between the pipeline stages itself. ``--schedule megatron`` hands
@@ -46,6 +49,7 @@ from megatron.core.context_parallel.tree.block_placement import place_blocks
 from megatron.core.context_parallel.tree.engine import PipelineNeighbors, TreeReplayEngine
 from megatron.core.context_parallel.tree.plan import BlockPlan, ReplayPlan, ReplayPrimitive
 from megatron.core.context_parallel.tree.planner import (
+    BLOCK_PLAN_SCALE,
     AttentionShape,
     ClusterProfile,
     ReplayPlanner,
@@ -87,6 +91,7 @@ STRATEGIES = (
     "tree_cp_moveq",
     "mega_n_batched",
     "dcp_split",
+    "tree_cp_blocks",
 )
 
 
@@ -436,12 +441,17 @@ def calibrate(trainer: Trainer, lengths: list[int], samples: int) -> ClusterProf
     )
 
 
-def calibrate_scales(trainer: Trainer, profile: ClusterProfile, samples: int) -> ClusterProfile:
-    """Per-primitive calibration factors from held-out trees: measured over predicted time."""
+def calibrate_scales(
+    trainer: Trainer, profile: ClusterProfile, samples: int, block_tokens: int
+) -> ClusterProfile:
+    """Calibration factors from held-out trees: measured over predicted time.
+
+    One factor per primitive, and one for single-pass block plans.
+    """
     scales = {}
     ranks = trainer.group_size
     held_out = [(6000, [1500] * 8), (1500, [6000] * 8)]
-    for primitive in ReplayPrimitive:
+    for primitive in (*ReplayPrimitive, BLOCK_PLAN_SCALE):
         ratios = []
         for seed, (prompt_length, response_lengths) in enumerate(held_out):
             planner = ReplayPlanner(
@@ -449,9 +459,11 @@ def calibrate_scales(trainer: Trainer, profile: ClusterProfile, samples: int) ->
                 profile,
                 ranks,
                 degrees=(ranks,),
-                primitives=(primitive,),
+                primitives=() if primitive == BLOCK_PLAN_SCALE else (primitive,),
                 overlap_passes=trainer.overlap_passes,
                 fuse_passes=trainer.fuse_passes,
+                block_plans=primitive == BLOCK_PLAN_SCALE,
+                block_tokens=block_tokens,
             )
             planned = planner.plan(prompt_length, response_lengths)
             tree = random_tree(prompt_length, response_lengths, trainer.vocabulary, seed)
@@ -504,6 +516,7 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
                 "lanes": (1,),
             },
             "tree_cp_moveq": {"degrees": (ranks,), "primitives": (ReplayPrimitive.MOVE_Q,)},
+            "tree_cp_blocks": {"block_plans": True, "block_tokens": blocks},
         }[strategy]
         planned = ReplayPlanner(
             trainer.shape,
@@ -599,7 +612,9 @@ def main() -> None:
         profile = ClusterProfile(**json.loads(arguments.profile.read_text()))
     else:
         profile = calibrate(trainer, arguments.calibration_lengths, arguments.calibration_samples)
-        profile = calibrate_scales(trainer, profile, arguments.calibration_samples)
+        profile = calibrate_scales(
+            trainer, profile, arguments.calibration_samples, arguments.block_tokens
+        )
         if rank == 0 and arguments.profile is not None:
             arguments.profile.parent.mkdir(parents=True, exist_ok=True)
             arguments.profile.write_text(json.dumps(dataclasses.asdict(profile), indent=1))

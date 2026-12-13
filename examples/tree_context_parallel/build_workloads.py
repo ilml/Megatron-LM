@@ -13,6 +13,8 @@ Corpus files (download them first):
                 prompt, the answer the response.
   longalign     long.jsonl of LongAlign-10k: user message and assistant message.
   lmsys         parquet files of LMSYS-Chat-1M: every user-assistant turn is one pair.
+  lmsys_history the same files: every assistant message is a response, and the conversation
+                up to and including the user message before it is its prompt.
   wildchat      parquet files of WildChat-1M, by the same rule as lmsys.
   openthoughts  parquet files of OpenThoughts-114k: the problem and the reasoning trace.
 """
@@ -26,11 +28,19 @@ from typing import Iterator
 from tokenizers import Tokenizer
 
 
-def _message_pairs(messages: list[dict], role_key: str, text_key: str) -> Iterator[tuple[str, str]]:
-    """Consecutive (user, assistant) messages of a conversation."""
-    for first, second in zip(messages, messages[1:]):
+def _message_pairs(
+    messages: list[dict], role_key: str, text_key: str, history: bool = False
+) -> Iterator[tuple[str, str]]:
+    """Consecutive (user, assistant) messages of a conversation.
+
+    With ``history`` the prompt is the conversation up to and including the user message.
+    """
+    for index, (first, second) in enumerate(zip(messages, messages[1:])):
         if first[role_key] in ("user", "human") and second[role_key] in ("assistant", "gpt"):
-            yield first[text_key], second[text_key]
+            prompt = first[text_key]
+            if history:
+                prompt = "\n\n".join(message[text_key] for message in messages[: index + 1])
+            yield prompt, second[text_key]
 
 
 def _jsonl_pairs(path: Path) -> Iterator[tuple[str, str]]:
@@ -43,12 +53,12 @@ def _jsonl_pairs(path: Path) -> Iterator[tuple[str, str]]:
                 yield f"{row['context']}\n\n{row['query']}", row["answer"]
 
 
-def _parquet_pairs(path: Path, column: str, role_key: str, text_key: str):
+def _parquet_pairs(path: Path, column: str, role_key: str, text_key: str, history: bool = False):
     import pyarrow.parquet as parquet
 
     for batch in parquet.ParquetFile(path).iter_batches(batch_size=512, columns=[column]):
         for messages in batch.column(0).to_pylist():
-            yield from _message_pairs(messages, role_key, text_key)
+            yield from _message_pairs(messages, role_key, text_key, history)
 
 
 def corpus_pairs(dataset: str, files: list[Path]) -> Iterator[tuple[str, str]]:
@@ -56,8 +66,10 @@ def corpus_pairs(dataset: str, files: list[Path]) -> Iterator[tuple[str, str]]:
     for path in sorted(files):
         if dataset in ("longreward", "longalign"):
             yield from _jsonl_pairs(path)
-        elif dataset in ("lmsys", "wildchat"):
-            yield from _parquet_pairs(path, "conversation", "role", "content")
+        elif dataset in ("lmsys", "lmsys_history", "wildchat"):
+            yield from _parquet_pairs(
+                path, "conversation", "role", "content", history=dataset == "lmsys_history"
+            )
         elif dataset == "openthoughts":
             yield from _parquet_pairs(path, "conversations", "from", "value")
         else:

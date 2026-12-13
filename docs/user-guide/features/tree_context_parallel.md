@@ -72,7 +72,10 @@ the pipeline stages, once instead of twice, which matters when the fixed cost of
 comparable with its token work. Plans with several rounds keep their passes, so that a round
 frees its activations before the next one runs. `ReplayPlanner(..., fuse_passes=True)` counts
 one pass for such a plan, and `TreeReplayForwardStep(..., fuse_passes=True)` does the same
-under Megatron's forward-backward functions.
+under Megatron's forward-backward functions. There a stage runs every pass of a tree before it
+hands the tree to the next stage, so the fused pass saves a model call per stage and tree;
+under the engine's own loop with overlapped passes the stages already work on the prefill and
+the replay at the same time, and fusing gains nothing.
 
 `ReplayPlanner(..., block_plans=True)` extends the search beyond the primitives of the paper:
 for every degree it also scores a single-pass block plan (`place_blocks`), in which the prompt
@@ -168,7 +171,9 @@ prompt-response corpora:
 
 - `build_workloads.py` tokenizes a corpus into prompt-response pairs and, for every token
   budget `B = G * (prompt + response)` and group size `G`, keeps the pairs whose length is
-  closest to `B / G`.
+  closest to `B / G`. For LMSYS-Chat-1M the rule `lmsys` takes every user-assistant turn on
+  its own, and `lmsys_history` takes the conversation up to a user message as the prompt of
+  the assistant message that follows.
 - `replay_benchmark.py` trains on the trees of a workload with one strategy after the other
   and records the step time, the attention and communication time, the prefill and replay
   time, the bytes moved and the plans. `--restart-per-strategy` starts every strategy from

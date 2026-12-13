@@ -77,16 +77,23 @@ def corpus_pairs(dataset: str, files: list[Path]) -> Iterator[tuple[str, str]]:
 
 
 def token_lengths(
-    pairs: Iterator[tuple[str, str]], tokenizer: Tokenizer, max_pairs: int, batch: int = 64
+    pairs: Iterator[tuple[str, str]],
+    tokenizer: Tokenizer,
+    max_pairs: int,
+    batch: int = 64,
+    min_response: int = 2,
 ) -> list[tuple[int, int]]:
-    """Prompt and response token counts of the valid pairs: both sides non-empty."""
+    """Prompt and response token counts of the valid pairs.
+
+    A pair is valid with a non-empty prompt and at least ``min_response`` response tokens.
+    """
     lengths: list[tuple[int, int]] = []
     texts: list[str] = []
 
     def flush() -> None:
         counts = [len(encoding.ids) for encoding in tokenizer.encode_batch(texts)]
         for prompt, response in zip(counts[0::2], counts[1::2]):
-            if prompt >= 1 and response >= 2:
+            if prompt >= 1 and response >= min_response:
                 lengths.append((prompt, response))
         texts.clear()
 
@@ -130,13 +137,22 @@ def main() -> None:
     parser.add_argument("--group-sizes", type=int, nargs="+", default=[8])
     parser.add_argument("--trees", type=int, default=4, help="trees per budget and group size")
     parser.add_argument("--max-pairs", type=int, default=200_000)
+    parser.add_argument(
+        "--min-response",
+        type=int,
+        default=2,
+        help="skip pairs with fewer response tokens; a ring gives every rank a part of each response",
+    )
     arguments = parser.parse_args()
 
     tokenizer = Tokenizer.from_file(str(arguments.tokenizer))
     tokenizer.no_truncation()
     tokenizer.no_padding()
     lengths = token_lengths(
-        corpus_pairs(arguments.dataset, arguments.files), tokenizer, arguments.max_pairs
+        corpus_pairs(arguments.dataset, arguments.files),
+        tokenizer,
+        arguments.max_pairs,
+        min_response=max(arguments.min_response, 2),
     )
     workload = {
         "dataset": arguments.dataset,

@@ -173,7 +173,8 @@ prompt-response corpora:
   budget `B = G * (prompt + response)` and group size `G`, keeps the pairs whose length is
   closest to `B / G`. For LMSYS-Chat-1M the rule `lmsys` takes every user-assistant turn on
   its own, and `lmsys_history` takes the conversation up to a user message as the prompt of
-  the assistant message that follows.
+  the assistant message that follows. `--min-response` skips pairs whose response is too
+  short to give every rank of a ring a part of it.
 - `replay_benchmark.py` trains on the trees of a workload with one strategy after the other
   and records the step time, the attention and communication time, the prefill and replay
   time, the bytes moved and the plans. `--restart-per-strategy` starts every strategy from

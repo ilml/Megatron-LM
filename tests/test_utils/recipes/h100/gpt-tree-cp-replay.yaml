@@ -1,0 +1,29 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+type: basic
+format_version: 1
+maintainers: [mcore]
+loggers: [stdout]
+spec:
+  name: '{test_case}_{environment}_{platforms}'
+  model: gpt
+  build: mcore-pyt-{environment}
+  nodes: 1
+  gpus: 4
+  n_repeat: 1
+  platforms: dgx_h100
+  time_limit: 900
+  script: |-
+    set -euo pipefail
+    cd /opt/megatron-lm
+    export CUDA_DEVICE_MAX_CONNECTIONS=1
+    uv run --no-sync python -m torch.distributed.run \
+      --standalone --nproc-per-node=4 \
+      --log-dir={assets_dir}/logs --redirects=3 --tee=3 \
+      -m tests.functional_tests.test_cases.gpt.gpt_tree_cp_replay.test_training \
+      --output={assets_dir}/loss_trajectories.json
+products:
+  - test_case: [gpt_tree_cp_replay]
+    products:
+      - environment: [dev]
+        scope: [mr-github]
+        platforms: [dgx_h100]

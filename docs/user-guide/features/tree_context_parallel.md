@@ -64,6 +64,16 @@ tree first and the backwards in reverse order, so that consecutive stages work o
 passes at the same time; the activations of all passes are then alive together, and
 `ReplayPlanner(..., overlap_passes=True)` accounts for that memory.
 
+`TreeReplayEngine(..., fuse_passes=True)` runs the prefill and the replay of a split plan with
+one round as a single pass: a rank feeds its prompt rows and its replay rows to the model
+together, and every attention layer prefills the prompt rows and then replays the others
+against the prompt key-values of that layer. The tree then goes through the model, and through
+the pipeline stages, once instead of twice, which matters when the fixed cost of a pass is
+comparable with its token work. Plans with several rounds keep their passes, so that a round
+frees its activations before the next one runs. `ReplayPlanner(..., fuse_passes=True)` counts
+one pass for such a plan, and `TreeReplayForwardStep(..., fuse_passes=True)` does the same
+under Megatron's forward-backward functions.
+
 ## Usage
 
 Swap the core attention of the layer spec and drive the model with the engine:
@@ -158,7 +168,11 @@ prompt-response corpora:
   of the engine's own pass loop; `mega_n` then is one micro-batch per trajectory in the 1F1B
   order. `--trees-per-step` replays several trees per optimizer step: under Megatron's
   schedule they are the micro-batches of the step, and the pipeline stages work on different
-  trees at the same time.
+  trees at the same time. `--fuse-passes` runs prefill and a single replay round as one pass.
+- `megatron_cp_baseline.py` times Megatron's own context parallelism on the same trees: the
+  stock `GPTModel` with Transformer Engine's ring attention (`context_parallel_size`), every
+  trajectory a padded sample and a micro-batch of its own under Megatron's forward-backward
+  function. It uses none of the tree code and gives the same loss as `mega_n`.
 - `planner_benchmark.py` times the planner and block-level placement against the tree size.
 
 | Strategy | Plan |

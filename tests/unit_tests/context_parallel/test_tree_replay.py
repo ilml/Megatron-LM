@@ -5,6 +5,7 @@
 import itertools
 import re
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
@@ -178,8 +179,18 @@ def _build_model(layers=2):
         variable_seq_lengths=True,
     )
     stage = parallel_state.get_pipeline_model_parallel_rank()
-    # Torch norms and the eager kernels keep the whole model differentiable in float64.
+    # Torch norms and the eager kernels keep the whole model differentiable in float64. The local
+    # spec takes Apex's fused layer norm where Apex is installed, and its kernel has no float64
+    # backward, so the norms of the layer are set here as the final norm of the block is below.
     layer_spec = with_tree_attention(get_gpt_layer_local_spec(), "torch")
+    layer_spec = replace(
+        layer_spec,
+        submodules=replace(
+            layer_spec.submodules,
+            input_layernorm=WrappedTorchNorm,
+            pre_mlp_layernorm=WrappedTorchNorm,
+        ),
+    )
     model = GPTModel(
         config=config,
         transformer_layer_spec=TransformerBlockSubmodules(

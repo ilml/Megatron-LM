@@ -275,6 +275,23 @@ def _plans(world, tree):
             ),
             zigzag=False,
         ),
+        # The same two primitives with every branch in one round: plans whose prefill and
+        # replay an engine can fuse into one pass.
+        "lane_rings_one_round": ReplayPlan(
+            world,
+            ReplayPrimitive.TREE_MOVE_KV,
+            1,
+            world,
+            (tuple(tuple(replayed[lane::world]) for lane in range(world)),),
+        ),
+        "move_q_one_round": ReplayPlan(
+            world,
+            ReplayPrimitive.MOVE_Q,
+            1,
+            half,
+            (tuple(tuple(replayed[lane::half]) for lane in range(half)),),
+            zigzag=False,
+        ),
         "blocks": place_blocks(tree.prompt_length, replay, world, block_tokens=4),
         "split_blocks": place_blocks(tree.prompt_length, replay, world, block_tokens=4, split=True),
         "planned": ReplayPlanner(
@@ -287,14 +304,20 @@ def _plans(world, tree):
     }
 
 
-def _assert_engine_matches_flattened(group, tree, plan):
-    """Loss, target count and parameter gradients of a plan against flattened trajectories."""
+def _assert_engine_matches_flattened(group, tree, plan, fuse_passes=False):
+    """Loss, target count and parameter gradients of a plan against flattened trajectories.
+
+    Returns the number of passes this rank ran through the model.
+    """
     model = _seed_parameters(_build_model())
     parameters = list(model.parameters())
     expected_loss = _flattened_loss(model, tree)
     expected = torch.autograd.grad(expected_loss, parameters)
 
-    result = TreeReplayEngine(model, group).run(tree, plan)
+    passes = []
+    hook = model.decoder.register_forward_hook(lambda *_: passes.append(1))
+    result = TreeReplayEngine(model, group, fuse_passes=fuse_passes).run(tree, plan)
+    hook.remove()
     loss = _summed(torch.tensor([result.loss], dtype=torch.float64, device="cuda"), group)
     targets = _summed(torch.tensor([result.targets], device="cuda"), group)
 
@@ -303,6 +326,7 @@ def _assert_engine_matches_flattened(group, tree, plan):
     for parameter, expected_grad in zip(parameters, expected):
         grad = torch.zeros_like(parameter) if parameter.grad is None else parameter.grad
         torch.testing.assert_close(_summed(grad, group), expected_grad, rtol=1e-8, atol=1e-9)
+    return len(passes)
 
 
 def _summed(values, group):
@@ -362,6 +386,33 @@ def test_engine_replays_a_prompt_shorter_than_the_group(name):
 
 
 @pytest.mark.parametrize("short_prompt", [False, True])
+@pytest.mark.parametrize(
+    "name",
+    ["prompt_reuse_ring", "lane_rings_one_round", "move_q_one_round", "split_blocks", "move_q"],
+)
+def test_engine_fuses_prefill_and_one_replay_round(name, short_prompt):
+    """With fused passes a split plan with one replay round goes through the model once,
+    prompt rows and replay rows together, and trains exactly; a plan with two rounds keeps
+    its passes."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        world = torch.distributed.get_world_size()
+        tree = _tree(world, short_prompt=short_prompt)
+        passes = _assert_engine_matches_flattened(
+            parallel_state.get_data_parallel_group(),
+            tree,
+            _plans(world, tree)[name],
+            fuse_passes=True,
+        )
+        if name == "move_q":
+            assert passes >= 2
+        else:
+            assert passes == 1
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("short_prompt", [False, True])
 @pytest.mark.parametrize("overlap_passes", [False, True])
 @pytest.mark.parametrize(
     "name",
@@ -371,6 +422,20 @@ def test_engine_reproduces_flattened_training_across_pipeline_stages(
     name, overlap_passes, short_prompt
 ):
     """Two pipeline stages that exchange activations give the gradients of the whole model."""
+    _assert_pipeline_stages_match_flattened(name, overlap_passes, short_prompt)
+
+
+@pytest.mark.parametrize("short_prompt", [False, True])
+@pytest.mark.parametrize(
+    "name", ["prompt_reuse_ring", "lane_rings_one_round", "move_q_one_round", "split_blocks"]
+)
+def test_engine_fuses_passes_across_pipeline_stages(name, short_prompt):
+    """A fused pass sends the prompt rows and the replay rows of a rank to the next stage
+    together; two stages give the gradients of the whole model."""
+    _assert_pipeline_stages_match_flattened(name, False, short_prompt, fuse_passes=True)
+
+
+def _assert_pipeline_stages_match_flattened(name, overlap_passes, short_prompt, fuse_passes=False):
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() % 2 != 0:
         pytest.skip("needs an even number of ranks")
     Utils.initialize_model_parallel(1, 1)
@@ -400,7 +465,9 @@ def test_engine_reproduces_flattened_training_across_pipeline_stages(
             previous=None if stage == 0 else 0,
             next=None if stage == 1 else 1,
         )
-        engine = TreeReplayEngine(model, group, neighbors, overlap_passes=overlap_passes)
+        engine = TreeReplayEngine(
+            model, group, neighbors, overlap_passes=overlap_passes, fuse_passes=fuse_passes
+        )
         engine.run(tree, _plans(degree, tree)[name])
         for parameter_name, parameter in model.named_parameters():
             global_name = parameter_name.replace("layers.0.", f"layers.{stage}.")
@@ -412,11 +479,13 @@ def test_engine_reproduces_flattened_training_across_pipeline_stages(
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("fuse_passes", [False, True])
 @pytest.mark.parametrize("short_prompt", [False, True])
 @pytest.mark.parametrize("stages", [1, 2])
-def test_megatron_schedules_replay_trees_as_micro_batches(stages, short_prompt):
+def test_megatron_schedules_replay_trees_as_micro_batches(stages, short_prompt, fuse_passes):
     """A tree per micro-batch under Megatron's forward-backward functions, without pipelining
-    and in the 1F1B order, gives the mean over the trees of the per-token loss gradients."""
+    and in the 1F1B order, gives the mean over the trees of the per-token loss gradients,
+    with the passes of a tree apart and with prefill and replay fused."""
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() % stages != 0:
         pytest.skip("the ranks do not divide into the stages")
     Utils.initialize_model_parallel(1, 1)
@@ -447,7 +516,7 @@ def test_megatron_schedules_replay_trees_as_micro_batches(stages, short_prompt):
         names = ["prompt_reuse_ring", "move_q", "split_blocks"]
         batches = [(tree, _plans(degree, tree)[name]) for tree, name in zip(trees, names)]
         reports = get_forward_backward_func()(
-            forward_step_func=TreeReplayForwardStep(group),
+            forward_step_func=TreeReplayForwardStep(group, fuse_passes=fuse_passes),
             data_iterator=iter(batches),
             model=[model],
             num_microbatches=len(batches),

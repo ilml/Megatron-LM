@@ -168,7 +168,7 @@ class Trainer:
         if arguments.schedule == "megatron":
             # Every pass of a tree is alive until the tree is backpropagated.
             self.overlap_passes = True
-            self.forward_step = TreeReplayForwardStep(self.group)
+            self.forward_step = TreeReplayForwardStep(self.group, fuse_passes=arguments.fuse_passes)
             self.forward_backward = get_forward_backward_func()
             self.engine = self.forward_step.engine(model)
         else:
@@ -181,8 +181,13 @@ class Trainer:
                 )
             self.overlap_passes = arguments.overlap_passes
             self.engine = TreeReplayEngine(
-                model, self.group, neighbors, overlap_passes=self.overlap_passes
+                model,
+                self.group,
+                neighbors,
+                overlap_passes=self.overlap_passes,
+                fuse_passes=arguments.fuse_passes,
             )
+        self.fuse_passes = arguments.fuse_passes
         self.world_ranks = torch.distributed.get_world_size()
 
     def _optimizer(self):
@@ -446,6 +451,7 @@ def calibrate_scales(trainer: Trainer, profile: ClusterProfile, samples: int) ->
                 degrees=(ranks,),
                 primitives=(primitive,),
                 overlap_passes=trainer.overlap_passes,
+                fuse_passes=trainer.fuse_passes,
             )
             planned = planner.plan(prompt_length, response_lengths)
             tree = random_tree(prompt_length, response_lengths, trainer.vocabulary, seed)
@@ -500,7 +506,12 @@ def make_plan(strategy: str, trainer: Trainer, profile: ClusterProfile, tree: Re
             "tree_cp_moveq": {"degrees": (ranks,), "primitives": (ReplayPrimitive.MOVE_Q,)},
         }[strategy]
         planned = ReplayPlanner(
-            trainer.shape, profile, ranks, overlap_passes=trainer.overlap_passes, **options
+            trainer.shape,
+            profile,
+            ranks,
+            overlap_passes=trainer.overlap_passes,
+            fuse_passes=trainer.fuse_passes,
+            **options,
         ).plan(tree.prompt_length, tree.response_lengths)
         plan, estimate = planned.plan, planned.estimate.seconds
     return plan, time.perf_counter() - start, estimate
@@ -542,6 +553,11 @@ def main() -> None:
         "--overlap-passes",
         action="store_true",
         help="run all forwards of a tree before its backwards, so that pipeline stages overlap",
+    )
+    parser.add_argument(
+        "--fuse-passes",
+        action="store_true",
+        help="run the prefill and a single replay round of a tree as one pass through the model",
     )
     parser.add_argument(
         "--schedule",
@@ -647,6 +663,7 @@ def main() -> None:
                     "ranks": trainer.world_ranks,
                     "pipeline_stages": arguments.pipeline_stages,
                     "overlap_passes": arguments.overlap_passes,
+                    "fuse_passes": arguments.fuse_passes,
                     "schedule": arguments.schedule,
                     "trees_per_step": arguments.trees_per_step,
                     "strategy": strategy,

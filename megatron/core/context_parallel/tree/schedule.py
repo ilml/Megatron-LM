@@ -35,11 +35,16 @@ class TreeReplayForwardStep:
     Args:
         group: Process group whose ranks execute trees together.
         timed: Whether the engines time attention and communication.
+        fuse_passes: Whether the engines run the prefill and a single replay round of a tree
+            as one pass (see :class:`TreeReplayEngine`).
     """
 
-    def __init__(self, group: torch.distributed.ProcessGroup, timed: bool = False) -> None:
+    def __init__(
+        self, group: torch.distributed.ProcessGroup, timed: bool = False, fuse_passes: bool = False
+    ) -> None:
         self.group = group
         self.timed = timed
+        self.fuse_passes = fuse_passes
         self._engines: dict[int, TreeReplayEngine] = {}
 
     def engine(self, model: torch.nn.Module) -> TreeReplayEngine:
@@ -47,7 +52,9 @@ class TreeReplayForwardStep:
         while hasattr(model, "module"):
             model = model.module
         if id(model) not in self._engines:
-            self._engines[id(model)] = TreeReplayEngine(model, self.group, timed=self.timed)
+            self._engines[id(model)] = TreeReplayEngine(
+                model, self.group, timed=self.timed, fuse_passes=self.fuse_passes
+            )
         return self._engines[id(model)]
 
     def __call__(self, data_iterator: Iterator, model: torch.nn.Module, *_):

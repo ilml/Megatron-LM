@@ -70,14 +70,19 @@ class PromptKeyValueCache:
 class TreePass:
     """What the attention layers of one rank execute during one pass."""
 
-    operation: TreeAttentionOperation
-    """Primitive built for this pass and rank."""
+    operation: TreeAttentionOperation | None
+    """Primitive built for this pass and rank; ``None`` for a pass made of ``parts``."""
 
     read_cache: PromptKeyValueCache | None = None
     """Prompt cache the layers read; set during replay."""
 
     record_cache: PromptKeyValueCache | None = None
     """Prompt cache the layers fill; set during prefill."""
+
+    parts: tuple[tuple[int, TreePass], ...] = ()
+    """Passes fused into one model call: the number of rows of each, in row order. Every
+    layer runs the primitives of the parts one after the other on their rows, so a replay
+    part reads the prompt key-values its prefill part recorded in the same layer."""
 
 
 @dataclass
@@ -181,15 +186,35 @@ class TreeContextParallelAttention(MegatronModule):
         if query.shape[1] != 1:
             raise ValueError("A tree context-parallel pass packs its tokens into batch size 1.")
         query, key, value = query[:, 0], key[:, 0], value[:, 0]
-        prompt_key = prompt_value = None
-        if current.record_cache is not None:
-            current.record_cache.record(self.layer_number, key, value)
-        if current.read_cache is not None:
-            prompt_key, prompt_value = current.read_cache.leaves(self.layer_number)
-        output = _TreeAttentionFunction.apply(
-            current.operation, query, key, value, prompt_key, prompt_value
-        )
+        if not current.parts:
+            output = self._attend(current, query, key, value)
+            return output.reshape(output.shape[0], 1, -1)
+        outputs = []
+        first = 0
+        for rows, part in current.parts:
+            last = first + rows
+            outputs.append(
+                self._attend(part, query[first:last], key[first:last], value[first:last])
+            )
+            first = last
+        if first != query.shape[0]:
+            raise ValueError("The parts of a fused pass do not cover its rows.")
+        # The backward runs the parts in reverse on every rank: autograd executes the node
+        # created last first, so a replay part leaves its gradient on the prompt key-values
+        # before the prefill part of the layer is differentiated.
+        output = torch.cat(outputs)
         return output.reshape(output.shape[0], 1, -1)
+
+    def _attend(self, tree_pass: TreePass, query: Tensor, key: Tensor, value: Tensor) -> Tensor:
+        """Run the primitive of one pass on its rows ``[tokens, heads, dim]``."""
+        prompt_key = prompt_value = None
+        if tree_pass.record_cache is not None:
+            tree_pass.record_cache.record(self.layer_number, key, value)
+        if tree_pass.read_cache is not None:
+            prompt_key, prompt_value = tree_pass.read_cache.leaves(self.layer_number)
+        return _TreeAttentionFunction.apply(
+            tree_pass.operation, query, key, value, prompt_key, prompt_value
+        )
 
     def _local_attention(self, query: Tensor, key: Tensor, value: Tensor) -> Tensor:
         """Causal attention over the local sequence with PyTorch's kernel."""

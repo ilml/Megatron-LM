@@ -276,6 +276,8 @@ class ReplayPlanner:
         zigzag: Whether plans shard sequences over a lane in zigzag order.
         overlap_passes: Whether the engine keeps all passes of a tree alive at once (see
             :class:`TreeReplayEngine`): rounds then add up in memory instead of sharing it.
+        fuse_passes: Whether the engine runs the prefill and a single replay round as one
+            pass: such a plan then pays the fixed cost of a pass once.
     """
 
     def __init__(
@@ -290,6 +292,7 @@ class ReplayPlanner:
         max_exact_units: int = 10,
         zigzag: bool = True,
         overlap_passes: bool = False,
+        fuse_passes: bool = False,
     ) -> None:
         if degrees is None:
             degrees = sorted({2**power for power in range(group_size.bit_length())} | {group_size})
@@ -302,6 +305,7 @@ class ReplayPlanner:
         self.max_exact_units = max_exact_units
         self.zigzag = zigzag
         self.overlap_passes = overlap_passes
+        self.fuse_passes = fuse_passes
 
     def plan(self, prompt_length: int, response_lengths: Sequence[int]) -> PlannedReplay:
         """Return the fastest feasible plan of a tree.
@@ -518,7 +522,11 @@ class ReplayPlanner:
         if peak > profile.memory_bytes:
             return None
         scale = profile.scale(plan.primitive)
-        return PlanEstimate(scale * (prefill + replay), scale * prefill, scale * replay, peak)
+        total = prefill + replay
+        if self.fuse_passes and len(plan.placement) == 1:
+            # Prompt rows and replay rows go through the model in one call.
+            total -= profile.pass_seconds
+        return PlanEstimate(scale * total, scale * prefill, scale * replay, peak)
 
 
 def flattened_ring_plan(

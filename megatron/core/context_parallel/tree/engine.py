@@ -91,12 +91,28 @@ class _Pass:
 
     kind: PassKind
     layout: PassLayout
-    operation: TreeAttentionOperation
+    operation: TreeAttentionOperation | None
     read_cache: PromptKeyValueCache | None = None
     record_cache: PromptKeyValueCache | None = None
     received: Tensor | None = None
     output: Tensor | None = None
     loss: Tensor | None = None
+    parts: tuple[_Pass, ...] = ()
+    """The passes one model call runs together; ``operation`` and the caches are theirs."""
+
+    def token_count(self, rank: int) -> int:
+        """Rows of a rank in the pass."""
+        if self.parts:
+            return sum(part.layout.token_count(rank) for part in self.parts)
+        return self.layout.token_count(rank)
+
+    def tree_pass(self, rank: int) -> TreePass:
+        """What the attention layers of a rank execute during the pass."""
+        if not self.parts:
+            return TreePass(self.operation, self.read_cache, self.record_cache)
+        return TreePass(
+            None, parts=tuple((part.token_count(rank), part.tree_pass(rank)) for part in self.parts)
+        )
 
 
 @dataclass
@@ -132,6 +148,13 @@ class TreeReplayEngine:
     pass has gone forward and backward through every stage. The activations of all passes of
     a tree are alive at the same time.
 
+    With ``fuse_passes`` the prefill and the replay of a split plan with one round are one
+    pass: a rank feeds its prompt rows and its replay rows to the model together, and every
+    attention layer prefills the prompt rows and then replays the others against the prompt
+    key-values of that layer. The tree then costs one traversal of the model, and of the
+    pipeline stages, instead of two. Plans with several rounds keep their passes, which is
+    what lets a round free its activations before the next one runs.
+
     :meth:`forward` instead builds every pass of a tree into one differentiable graph and
     leaves the backward, and the exchange between pipeline stages, to the caller. That is the
     form Megatron's forward-backward schedules need: a tree is one micro-batch (see
@@ -144,6 +167,7 @@ class TreeReplayEngine:
         pipeline: Neighbors across pipeline stages, or ``None`` without pipeline parallelism.
         timed: Whether to time attention and communication; adds device synchronization.
         overlap_passes: Whether to run all forwards of a tree before its backwards.
+        fuse_passes: Whether to run the prefill and a single replay round as one pass.
     """
 
     def __init__(
@@ -153,6 +177,7 @@ class TreeReplayEngine:
         pipeline: PipelineNeighbors | None = None,
         timed: bool = False,
         overlap_passes: bool = False,
+        fuse_passes: bool = False,
     ) -> None:
         self.model = model
         self.group = group
@@ -181,6 +206,7 @@ class TreeReplayEngine:
             raise ValueError("The pipeline neighbors do not match the stage of the model.")
         self.timed = timed
         self.overlap_passes = overlap_passes
+        self.fuse_passes = fuse_passes
         self.phases = PhaseTimers()
         self._operations: dict[tuple[PassLayout, type], TreeAttentionOperation] = {}
 
@@ -274,7 +300,7 @@ class TreeReplayEngine:
         for step in passes:
             rows = None
             if received is not None:
-                rows = received[first_row : first_row + step.layout.token_count(self.rank)]
+                rows = received[first_row : first_row + step.token_count(self.rank)]
                 first_row += rows.shape[0]
             self._timed(step, self._forward, step, tree, plan, loss_scale, result, rows, False)
         if received is not None and first_row != received.shape[0]:
@@ -315,22 +341,28 @@ class TreeReplayEngine:
             if self.rank in layout.ranks:
                 passes.append(_Pass(kind, layout, self._operation(layout, build), **caches))
 
+        def fused() -> list[_Pass]:
+            # One model call for the prefill and the replay round this rank takes part in.
+            return [_Pass("fused", passes[0].layout, None, parts=tuple(passes))] if passes else []
+
         if isinstance(plan, BlockPlan):
             layouts = block_layouts(tree.prompt_length, plan, self.group_size)
             if not plan.split:
                 add("fused", layouts[0], ExchangeKV)
                 return passes
-            cache = PromptKeyValueCache(attached)
+            cache = PromptKeyValueCache(attached or self.fuse_passes)
             add("prefill", layouts[0], MoveKVRing, record_cache=cache)
             add("replay", layouts[1], ExchangeKV, read_cache=cache)
-            return passes
+            return fused() if self.fuse_passes else passes
         if plan.primitive is ReplayPrimitive.RING:
             for layout in fused_layouts(
                 tree.prompt_length, tree.replay_lengths, plan, self.group_size
             ):
                 add("fused", layout, MoveKVRing)
             return passes
-        cache = PromptKeyValueCache(attached)
+        layouts = replay_layouts(tree.prompt_length, tree.replay_lengths, plan, self.group_size)
+        fuse = self.fuse_passes and len(layouts) == 1
+        cache = PromptKeyValueCache(attached or fuse)
         add(
             "prefill",
             prefill_layout(tree.prompt_length, plan, self.group_size),
@@ -338,16 +370,26 @@ class TreeReplayEngine:
             record_cache=cache,
         )
         build = MoveQ if plan.primitive is ReplayPrimitive.MOVE_Q else MoveKVRing
-        for layout in replay_layouts(
-            tree.prompt_length, tree.replay_lengths, plan, self.group_size
-        ):
+        for layout in layouts:
             add("replay", layout, build, read_cache=cache)
-        return passes
+        return fused() if fuse else passes
 
     def _inputs(
         self, step: _Pass, tree: ReplayTree, plan: ReplayPlan | BlockPlan
     ) -> tuple[Tensor, Tensor, _Targets]:
         """Token ids, positions and prediction targets of this rank's rows in a pass."""
+        if step.parts:
+            ids, positions, targets = [], [], _Targets()
+            first_row = 0
+            for part in step.parts:
+                part_ids, part_positions, part_targets = self._inputs(part, tree, plan)
+                ids.append(part_ids)
+                positions.append(part_positions)
+                targets.rows += [rows + first_row for rows in part_targets.rows]
+                targets.labels += part_targets.labels
+                targets.weights += part_targets.weights
+                first_row += part_ids.numel()
+            return torch.cat(ids), torch.cat(positions), targets
         prompt_length = tree.prompt_length
         ids: list[Tensor] = []
         positions: list[Tensor] = []
@@ -435,7 +477,7 @@ class TreeReplayEngine:
         rotary_pos_emb = None
         if rotary is not None:
             rotary_pos_emb = rotary.get_emb(last_position + 1)[positions]
-        self.state.current = TreePass(step.operation, step.read_cache, step.record_cache)
+        self.state.current = step.tree_pass(self.rank)
         try:
             hidden = self.model.decoder(
                 hidden_states=hidden, attention_mask=None, rotary_pos_emb=rotary_pos_emb
